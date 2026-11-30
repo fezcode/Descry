@@ -153,6 +153,18 @@ static void emit_blank(ParseCtx* c)
 static int cb_enter_block(MD_BLOCKTYPE t, void* detail, void* ud)
 {
     ParseCtx* c = ud;
+    /* A block opening inside a list item (a nested list, a code fence, a
+     * quote, a table) ends the item's own line first. Without this the
+     * nested block restarted the line and the item's text vanished:
+     * "1. parent" followed by an indented "- child" showed only the child. */
+    if (t == MD_BLOCK_UL || t == MD_BLOCK_OL || t == MD_BLOCK_LI ||
+        t == MD_BLOCK_CODE || t == MD_BLOCK_QUOTE || t == MD_BLOCK_TABLE ||
+        t == MD_BLOCK_H || t == MD_BLOCK_HR) {
+        if (c->in_text_block) {
+            if (c->doc->len > c->line_start) finalize_current_line(c);
+            c->in_text_block = 0;
+        }
+    }
     switch (t) {
         case MD_BLOCK_DOC: break;
         case MD_BLOCK_QUOTE: c->quote_depth++; break;
@@ -654,6 +666,14 @@ int md_has_image_ext(const char* name, size_t n)
 static int cb_text(MD_TEXTTYPE t, const MD_CHAR* text, MD_SIZE size, void* ud)
 {
     ParseCtx* c = ud;
+    /* Text of a list item that continues after a nested block: a
+     * continuation line under the item, not dropped. */
+    if (!c->in_text_block && c->list_depth > 0 && !c->in_table &&
+        t != MD_TEXT_SOFTBR && t != MD_TEXT_BR) {
+        c->cur_kind      = LINE_NORMAL;
+        c->in_text_block = 1;
+        c->line_start    = c->doc->len;
+    }
     if (!c->in_text_block) return 0;
     if (c->skip_text)      return 0;
 

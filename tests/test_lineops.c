@@ -1,6 +1,7 @@
 /* Unit tests for lineops.c (and the undo groups it relies on in buffer.c). */
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "buffer.h"
@@ -178,6 +179,38 @@ static void test_queries(void)
     assert(lineops_selection_multiline(&B));
 }
 
+static void test_tables(void)
+{
+    char* t = lineops_table_new(2, 1);
+    assert(strcmp(t,
+        "| Column 1 | Column 2 |\n"
+        "| -------- | -------- |\n"
+        "|          |          |\n") == 0);
+    free(t);
+
+    /* A spreadsheet paste: tabs, a ragged row, CRLF. */
+    const char* tsv = "Name\tQty\r\nApple\t3\r\nPear\r\n";
+    t = lineops_table_from_text(tsv, strlen(tsv));
+    assert(t && strcmp(t,
+        "| Name  | Qty |\n"
+        "| ----- | --- |\n"
+        "| Apple | 3   |\n"
+        "| Pear  |     |\n") == 0);
+    free(t);
+
+    /* CSV with quotes, an escaped quote, a pipe, and a non-ASCII name. */
+    const char* csv = "city,note\n\"Paris, FR\",\"say \"\"hi\"\"\"\nİzmir,a|b\n";
+    t = lineops_table_from_text(csv, strlen(csv));
+    assert(t && strcmp(t,
+        "| city      | note     |\n"
+        "| --------- | -------- |\n"
+        "| Paris, FR | say \"hi\" |\n"
+        "| İzmir     | a\\|b     |\n") == 0);
+    free(t);
+
+    assert(lineops_table_from_text("just words\nhere", 15) == NULL);
+}
+
 int main(void)
 {
     buffer_init(&B);
@@ -187,6 +220,7 @@ int main(void)
     test_wrap();
     test_link();
     test_queries();
+    test_tables();
     buffer_free(&B);
     printf("lineops: all tests passed\n");
     return 0;

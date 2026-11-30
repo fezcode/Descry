@@ -91,6 +91,10 @@ preview rendering, plugin host — without the Electron tax.
   it. Alt+Up/Down move lines, Shift+Alt+Down duplicates them, Tab and
   Shift+Tab indent and outdent selections and list items. Each is one undo
   step. With text selected, the status bar counts its words.
+- **Table generator** — Edit → Insert Table… asks for a size (`3x4`) and
+  inserts an aligned blank table with the first header selected. Select
+  rows copied from a spreadsheet (tab-separated) or a CSV first, and it
+  turns them into a Markdown table instead.
 - **Auto save** (File → Auto Save, off by default) — saves a note a second
   after you stop typing, when you switch tabs and when Descry loses focus,
   never over a file that changed on disk meanwhile.

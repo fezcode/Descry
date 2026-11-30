@@ -12497,6 +12497,7 @@ static void action_zoom_out      (App* a);
 static void action_zoom_reset    (App* a);
 static void action_reopen_closed_tab(App* a);
 static void action_toggle_autosave(App* a);
+static void action_insert_table  (App* a);
 static void action_keybindings   (App* a);
 static void action_colors        (App* a);
 static void action_reload_file   (App* a);
@@ -12535,6 +12536,7 @@ static const MenuItem MENU_EDIT[] = {
     { "Move Line Up", "Alt+Up", action_move_line_up },
     { "Move Line Down","Alt+Down", action_move_line_down },
     { "Duplicate Line","Shift+Alt+Down", action_duplicate_line },
+    { "Insert Table\xe2\x80\xa6", NULL, action_insert_table },
     { "Find",         "Ctrl+F", action_find },
     { "Find / Replace","Ctrl+H",action_find_replace },
     { "Vault Search", NULL,     action_vsearch },
@@ -22615,6 +22617,111 @@ static void autosave_poll(App* a)
         autosave_now(a);
 }
 
+/* Insert Table: with rows selected that are tab- or comma-separated (a
+ * spreadsheet paste, a CSV) convert them into a Markdown table; with nothing
+ * selected, ask for a size and insert a blank table with "Column 1" selected
+ * to type over. One undo step, with a blank line between the table and any
+ * text around it. */
+/* Whitespace-only line starting at s (a '\r' before its '\n' counts). */
+static bool buf_line_blank_at(const Buffer* b, size_t s)
+{
+    for (size_t i = s; i < b->len && b->data[i] != '\n'; ++i)
+        if (b->data[i] != ' ' && b->data[i] != '\t' && b->data[i] != '\r') return false;
+    return true;
+}
+
+static void action_insert_table(App* a)
+{
+    if (a->viewing_image) { app_notify(a, "image files are view-only"); return; }
+    if (!a->edit_mode) { app_notify(a, "switch to edit mode first (Ctrl+E)"); return; }
+    Buffer* b = &a->buf;
+    char*  table = NULL;
+    bool   converting = buffer_has_selection(b);
+    bool   after_text = false;     /* the table goes below a line of text */
+    size_t lo, hi;                 /* the range the table replaces */
+
+    if (converting) {
+        buffer_get_selection(b, &lo, &hi);
+        table = lineops_table_from_text(b->data + lo, hi - lo);
+        if (!table) {
+            app_notify(a, "select tab- or comma-separated rows to make a table "
+                          "from them, or nothing to insert a new one");
+            return;
+        }
+        if (hi > lo && b->data[hi - 1] == '\n') hi--;
+    } else {
+        char out[32];
+        if (!app_prompt_modal(a, "Insert table",
+                              "Columns x rows, for example 3x4", "3x3",
+                              out, sizeof out, NULL))
+            return;
+        char* p = out;
+        int cols = (int)strtol(p, &p, 10);
+        while (*p == ' ' || *p == 'x' || *p == 'X' || *p == '*' || *p == ',') p++;
+        int rows = (int)strtol(p, NULL, 10);
+        if (cols < 1) { app_notify(a, "type a size like 3x4"); return; }
+        table = lineops_table_new(cols, rows < 1 ? 1 : rows);
+        if (!table) return;
+        lo = hi = b->cursor;
+    }
+    /* Whole lines, without a line's own '\r' (CRLF stays intact). */
+    while (lo > 0 && b->data[lo - 1] != '\n') lo--;
+    while (hi < b->len && b->data[hi] != '\n') hi++;
+    if (hi > lo && b->data[hi - 1] == '\r') hi--;
+    if (!converting && !buf_line_blank_at(b, lo)) {
+        after_text = true;         /* keep the caret's line, go below it */
+        lo = hi;
+    }
+
+    const char* eol = buf_detect_line_endings(b) == 2 ? "\r\n" : "\n";
+    size_t el = strlen(eol), tl = strlen(table);
+    if (tl && table[tl - 1] == '\n') table[--tl] = 0;   /* ends are added below */
+
+    /* A blank line between the table and any text above or below it, so it
+     * neither joins the paragraph above nor swallows the line below. */
+    size_t prev = lo;
+    bool above_text;
+    if (after_text) above_text = true;
+    else if (lo == 0) above_text = false;
+    else {
+        prev = lo - 1;                                  /* on the '\n' above */
+        while (prev > 0 && b->data[prev - 1] != '\n') prev--;
+        above_text = !buf_line_blank_at(b, prev);
+    }
+    size_t next = hi < b->len ? hi + (b->data[hi] == '\r' ? 2 : 1) : b->len;
+    bool below_text = next < b->len && !buf_line_blank_at(b, next);
+
+    char* ins = malloc(tl * 2 + 4 * el + 1);
+    if (!ins) { free(table); return; }
+    size_t n = 0;
+    if (after_text) { memcpy(ins + n, eol, el); n += el; }
+    if (above_text) { memcpy(ins + n, eol, el); n += el; }
+    size_t table_off = n;
+    for (size_t i = 0; i < tl; ++i) {
+        if (table[i] == '\n' && el == 2) ins[n++] = '\r';
+        ins[n++] = table[i];
+    }
+    if (below_text) { memcpy(ins + n, eol, el); n += el; }
+    free(table);
+
+    buffer_group_begin(b);
+    buffer_set_cursor(b, lo, false);
+    if (hi > lo) { buffer_set_cursor(b, hi, true); buffer_delete_selection(b); }
+    buffer_insert(b, ins, n);
+    buffer_group_end(b);
+    free(ins);
+
+    if (converting) {
+        buffer_set_cursor(b, lo + table_off, false);
+        app_notify(a, "made a table from the selection");
+    } else {
+        size_t c1 = lo + table_off + 2;                 /* "| Column 1" */
+        buffer_set_cursor(b, c1, false);
+        buffer_set_cursor(b, c1 + 8, true);
+    }
+    edit_done(a);
+}
+
 static void action_toggle_autosave(App* a)
 {
     a->cfg_autosave = !a->cfg_autosave;
@@ -23522,6 +23629,7 @@ static const ActionEntry ACTIONS[] = {
     { "duplicate_line_up","Edit",      action_duplicate_line_up },
     { "reopen_closed_tab","File",      action_reopen_closed_tab },
     { "toggle_autosave", "File",       action_toggle_autosave },
+    { "insert_table",    "Edit",       action_insert_table    },
     { "toggle_split",    "View",       action_toggle_split    },
     { "toggle_spellcheck","View",      action_toggle_spellcheck },
     { "add_to_dictionary","Edit",      action_add_word_to_dict },

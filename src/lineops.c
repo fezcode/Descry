@@ -1,6 +1,7 @@
 /* lineops.c -- line and selection rewrites for the editor. See lineops.h. */
 #include "lineops.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -371,6 +372,195 @@ bool lineops_is_list_line(const Buffer* b, size_t pos)
     while (j < b->len && j - i < 9 && d[j] >= '0' && d[j] <= '9') j++;
     if (j == i || j + 1 >= b->len) return false;
     return (d[j] == '.' || d[j] == ')') && (d[j + 1] == ' ' || d[j + 1] == '\t');
+}
+
+/* ---- tables -------------------------------------------------------------- */
+
+typedef struct {
+    char** cells;           /* rows * cols, malloc'd strings ("" when missing) */
+    int    rows, cols;
+} LoGrid;
+
+static void lo_grid_free(LoGrid* g)
+{
+    if (g->cells)
+        for (int i = 0; i < g->rows * g->cols; ++i) free(g->cells[i]);
+    free(g->cells);
+}
+
+/* Display width in characters (UTF-8 lead bytes), for alignment. */
+static size_t lo_width(const char* s)
+{
+    size_t w = 0;
+    for (; *s; ++s) if (((unsigned char)*s & 0xC0) != 0x80) w++;
+    return w;
+}
+
+/* Render the grid as an aligned GFM table. */
+static char* lo_grid_render(const LoGrid* g)
+{
+    size_t width[64] = {0};
+    for (int c = 0; c < g->cols; ++c) {
+        width[c] = 3;                                   /* "---" minimum */
+        for (int r = 0; r < g->rows; ++r) {
+            size_t w = lo_width(g->cells[r * g->cols + c]);
+            if (w > width[c]) width[c] = w;
+        }
+    }
+    size_t cap = 1;
+    for (int r = 0; r < g->rows + 1; ++r)
+        for (int c = 0; c < g->cols; ++c) {
+            const char* cell = r == 0 ? g->cells[c] : r == 1 ? "" : g->cells[(r - 1) * g->cols + c];
+            cap += strlen(cell) + width[c] + 4;
+        }
+    cap += (size_t)(g->rows + 1) * 3;
+    char* out = malloc(cap);
+    if (!out) return NULL;
+    size_t n = 0;
+    for (int r = 0; r <= g->rows; ++r) {          /* row 1 is the divider */
+        for (int c = 0; c < g->cols; ++c) {
+            out[n++] = '|'; out[n++] = ' ';
+            if (r == 1) {
+                memset(out + n, '-', width[c]); n += width[c];
+            } else {
+                const char* cell = g->cells[(r == 0 ? 0 : r - 1) * g->cols + c];
+                size_t l = strlen(cell), w = lo_width(cell);
+                memcpy(out + n, cell, l); n += l;
+                memset(out + n, ' ', width[c] - w); n += width[c] - w;
+            }
+            out[n++] = ' ';
+        }
+        out[n++] = '|';
+        out[n++] = '\n';
+    }
+    out[n] = 0;
+    return out;
+}
+
+char* lineops_table_new(int cols, int rows)
+{
+    if (cols < 1) cols = 1;
+    if (cols > 64) cols = 64;
+    if (rows < 1) rows = 1;
+    if (rows > 64) rows = 64;
+    LoGrid g = { calloc((size_t)(rows + 1) * cols, sizeof(char*)), rows + 1, cols };
+    if (!g.cells) return NULL;
+    for (int i = 0; i < g.rows * g.cols; ++i) {
+        char tmp[24] = "";
+        if (i < cols) snprintf(tmp, sizeof tmp, "Column %d", i + 1);
+        if (!(g.cells[i] = strdup(tmp))) { lo_grid_free(&g); return NULL; }
+    }
+    char* out = lo_grid_render(&g);
+    lo_grid_free(&g);
+    return out;
+}
+
+/* One cell, trimmed, with '|' escaped so it can't split the Markdown row. */
+static char* lo_cell(const char* s, size_t n)
+{
+    while (n && (*s == ' ' || *s == '\t')) { s++; n--; }
+    while (n && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r')) n--;
+    char* out = malloc(n * 2 + 1);
+    if (!out) return NULL;
+    size_t k = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (s[i] == '|') out[k++] = '\\';
+        out[k++] = s[i];
+    }
+    out[k] = 0;
+    return out;
+}
+
+char* lineops_table_from_text(const char* s, size_t n)
+{
+    /* The separator: tabs if the first line has any, else commas. */
+    size_t first = 0;
+    while (first < n && s[first] != '\n') first++;
+    char sep = memchr(s, '\t', first) ? '\t' : memchr(s, ',', first) ? ',' : 0;
+    if (!sep) return NULL;
+
+    /* Pass 1 counts rows and columns, pass 2 fills the grid. */
+    LoGrid g = { NULL, 0, 0 };
+    for (int pass = 0; pass < 2; ++pass) {
+        int r = 0;
+        size_t i = 0;
+        while (i < n) {
+            size_t ls = i;
+            int c = 0;
+            /* skip blank lines */
+            size_t e = ls;
+            while (e < n && s[e] != '\n') e++;
+            bool blank = true;
+            for (size_t k = ls; k < e; ++k)
+                if (s[k] != ' ' && s[k] != '\t' && s[k] != '\r') { blank = false; break; }
+            if (blank) { i = e + 1; continue; }
+            while (i <= n) {
+                /* one field, quoted (CSV) or plain */
+                char* cell = NULL;
+                if (sep == ',' && i < n && s[i] == '"') {
+                    size_t cap = 16, k = 0;
+                    char* q = malloc(cap);
+                    if (!q) { lo_grid_free(&g); return NULL; }
+                    i++;
+                    while (i < n) {
+                        if (s[i] == '"') {
+                            if (i + 1 < n && s[i + 1] == '"') { i++; }
+                            else { i++; break; }
+                        }
+                        if (k + 2 >= cap) {
+                            char* nq = realloc(q, cap *= 2);
+                            if (!nq) { free(q); lo_grid_free(&g); return NULL; }
+                            q = nq;
+                        }
+                        q[k++] = (s[i] == '\n' || s[i] == '\r') ? ' ' : s[i];
+                        i++;
+                    }
+                    q[k] = 0;
+                    while (i < n && s[i] != sep && s[i] != '\n') i++;
+                    if (pass == 1) { cell = lo_cell(q, k); free(q); } else free(q);
+                } else {
+                    size_t fs = i;
+                    while (i < n && s[i] != sep && s[i] != '\n') i++;
+                    if (pass == 1) cell = lo_cell(s + fs, i - fs);
+                }
+                if (pass == 1) {
+                    if (c < g.cols) {
+                        free(g.cells[r * g.cols + c]);
+                        g.cells[r * g.cols + c] = cell ? cell : strdup("");
+                    } else {
+                        free(cell);
+                    }
+                }
+                c++;
+                if (i < n && s[i] == sep) { i++; continue; }
+                break;                                  /* end of line / text */
+            }
+            if (pass == 0 && c > g.cols) g.cols = c;
+            r++;
+            i++;                                        /* past the '\n' */
+        }
+        if (pass == 0) {
+            g.rows = r;
+            if (g.cols > 64) g.cols = 64;
+            if (g.rows == 0 || g.cols == 0) return NULL;
+            g.cells = calloc((size_t)g.rows * g.cols, sizeof(char*));
+            if (!g.cells) return NULL;
+            for (int k = 0; k < g.rows * g.cols; ++k) g.cells[k] = strdup("");
+        }
+    }
+    /* A lone header row still gets one empty body row. */
+    char* out;
+    if (g.rows == 1) {
+        LoGrid h = { calloc((size_t)2 * g.cols, sizeof(char*)), 2, g.cols };
+        if (!h.cells) { lo_grid_free(&g); return NULL; }
+        for (int c = 0; c < g.cols; ++c) { h.cells[c] = strdup(g.cells[c]); h.cells[g.cols + c] = strdup(""); }
+        out = lo_grid_render(&h);
+        lo_grid_free(&h);
+    } else {
+        out = lo_grid_render(&g);
+    }
+    lo_grid_free(&g);
+    return out;
 }
 
 bool lineops_selection_multiline(const Buffer* b)

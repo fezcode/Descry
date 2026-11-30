@@ -223,6 +223,37 @@ static void test_image_embeds(void)
     }
     md_doc_free(&d);
 
+    /* A list item with a nested list keeps its own text (it used to vanish,
+     * leaving only the children), at its own depth and number. */
+    d = parse("1. parent item\n    - child a\n    - child b\n2. next\n");
+    {
+        const char* want[] = { "parent item", "child a", "child b", "next" };
+        int depth[] = { 1, 2, 2, 1 }, num[] = { 1, 0, 0, 2 };
+        int k = 0;
+        for (size_t i = 0; i < d.line_count; ++i) {
+            if (d.lines[i].kind != LINE_LIST) continue;
+            assert(k < 4);
+            assert(d.lines[i].len == strlen(want[k]) &&
+                   memcmp(d.data + d.lines[i].start, want[k], d.lines[i].len) == 0);
+            assert(d.lines[i].indent == depth[k] && d.lines[i].list_num == num[k]);
+            k++;
+        }
+        assert(k == 4);
+    }
+    md_doc_free(&d);
+    /* Same for a code fence inside an item. */
+    d = parse("- run this:\n\n  ```\n  make\n  ```\n");
+    {
+        int found_item = 0, found_code = 0;
+        for (size_t i = 0; i < d.line_count; ++i) {
+            const MdLine* l = &d.lines[i];
+            if (l->kind == LINE_LIST && l->len == 9 && memcmp(d.data + l->start, "run this:", 9) == 0) found_item = 1;
+            if (l->kind == LINE_CODE && l->len == 4 && memcmp(d.data + l->start, "make", 4) == 0) found_code = 1;
+        }
+        assert(found_item && found_code);
+    }
+    md_doc_free(&d);
+
     assert(md_has_image_ext("x.PNG", 5) && md_has_image_ext("a.jpeg", 6));
     assert(!md_has_image_ext("png", 3) && !md_has_image_ext("note.md", 7));
 }

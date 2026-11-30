@@ -49,4 +49,14 @@ bool lineops_is_list_line(const Buffer* b, size_t pos);
 /* True if the selection spans more than one line. */
 bool lineops_selection_multiline(const Buffer* b);
 
+/* A blank Markdown table, cols x rows body rows, header cells "Column N",
+ * padded so the pipes line up. NULL-free malloc'd text with a trailing
+ * newline; NULL only when out of memory. cols/rows are clamped to 1..64. */
+char* lineops_table_new(int cols, int rows);
+
+/* Turn tab- or comma-separated rows (a spreadsheet paste, a CSV, with
+ * "quoted, cells" and "" escapes) into an aligned Markdown table whose
+ * first row is the header. NULL if the text has no separators. */
+char* lineops_table_from_text(const char* s, size_t n);
+
 #endif
