@@ -13,6 +13,7 @@ typedef struct {
     size_t        line_start;
     int           in_text_block;
     int           skip_text;     /* in image span: skip alt text          */
+    const char*   embed_skip_until; /* source end of an ![[embed]] already emitted */
     unsigned char style_mask;
     /* Pending task-list info from MD_BLOCK_LI; copied into the next emitted
      * line then cleared. */
@@ -560,6 +561,25 @@ static int cb_leave_span(MD_SPANTYPE t, void* detail, void* ud)
     return 0;
 }
 
+/* An image file extension at the end of name[0..n), case-insensitive. */
+int md_has_image_ext(const char* name, size_t n)
+{
+    static const char* const exts[] = { ".png", ".jpg", ".jpeg", ".svg", ".gif", ".webp", ".bmp" };
+    for (size_t i = 0; i < sizeof exts / sizeof exts[0]; ++i) {
+        size_t el = strlen(exts[i]);
+        if (n <= el) continue;
+        size_t k = 0;
+        while (k < el) {
+            char ch = name[n - el + k];
+            if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+            if (ch != exts[i][k]) break;
+            ++k;
+        }
+        if (k == el) return 1;
+    }
+    return 0;
+}
+
 static int cb_text(MD_TEXTTYPE t, const MD_CHAR* text, MD_SIZE size, void* ud)
 {
     ParseCtx* c = ud;
@@ -581,6 +601,51 @@ static int cb_text(MD_TEXTTYPE t, const MD_CHAR* text, MD_SIZE size, void* ud)
         finalize_current_line(c);
         c->line_start = c->doc->len;
         return 0;
+    }
+
+    /* Obsidian-style image embeds, `![[pic.png]]` / `![[sub/pic.png|300]]`:
+     * md4c sees plain text, so find them in the source the text points into
+     * and emit a LINE_IMAGE whose src starts with MD_EMBED_MARK ("find this
+     * file by name in the vault"). Plain text only -- never inside code or a
+     * link -- and the rest of the embed's text, which md4c may hand over in
+     * later chunks, is skipped. */
+    if (t == MD_TEXT_NORMAL && !(c->style_mask & (STYLE_CODE | STYLE_LINK))) {
+        const MD_CHAR* p   = text;
+        const MD_CHAR* end = text + size;
+        if (c->embed_skip_until) {
+            if (p >= c->src_lo && p < c->embed_skip_until) {
+                if (end <= c->embed_skip_until) return 0;
+                p = c->embed_skip_until;
+            }
+            c->embed_skip_until = NULL;
+        }
+        for (const MD_CHAR* q = p; q < end; ++q) {
+            if (*q != '!' || q < c->src_lo || q + 3 >= c->src_hi) continue;
+            if (q[1] != '[' || q[2] != '[') continue;
+            const char* s = q + 3;
+            const char* e = s;
+            while (e + 1 < c->src_hi && *e != '\n' && *e != '\r' &&
+                   !(e[0] == ']' && e[1] == ']')) e++;
+            if (!(e + 1 < c->src_hi && e[0] == ']' && e[1] == ']')) continue;
+            const char* bar = memchr(s, '|', (size_t)(e - s));
+            const char* te  = bar ? bar : e;
+            if (!md_has_image_ext(s, (size_t)(te - s))) continue;
+            if (q > p) data_emit(c->doc, p, (size_t)(q - p), c->style_mask, ctx_src_off(c, p), 1);
+            if (c->in_text_block) finalize_current_line(c);
+            size_t st = c->doc->len;
+            data_append_styled(c->doc, MD_EMBED_MARK, 1, 0);
+            data_append_styled(c->doc, s, (size_t)(te - s), 0);
+            emit_line(c, LINE_IMAGE, c->list_depth, st, c->doc->len - st);
+            c->line_start    = c->doc->len;
+            c->in_text_block = 1;
+            const char* after = e + 2;
+            if (after > end) { c->embed_skip_until = after; return 0; }
+            p = after;
+            q = after - 1;
+        }
+        text = p;
+        size = (MD_SIZE)(end - p);
+        if (!size) return 0;
     }
 
     /* CODE blocks may contain embedded \n separating logical code lines. */

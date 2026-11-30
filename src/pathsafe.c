@@ -3,6 +3,7 @@
 #include "pathsafe.h"
 
 #include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -68,6 +69,62 @@ int path_is_link(const char* path)
     struct stat st;
     return lstat(path, &st) == 0 && S_ISLNK(st.st_mode);
 #endif
+}
+
+/* Next '/'-separated component of *p (skipping empty ones): start and
+ * length, advancing *p. 0 at the end. */
+static int next_comp(const char** p, const char** s, size_t* n)
+{
+    while (**p == '/') ++*p;
+    if (!**p) return 0;
+    *s = *p;
+    while (**p && **p != '/') ++*p;
+    *n = (size_t)(*p - *s);
+    return 1;
+}
+
+static int comp_eq(const char* a, size_t an, const char* b, size_t bn)
+{
+    if (an != bn) return 0;
+    for (size_t i = 0; i < an; ++i) {
+        char x = a[i], y = b[i];
+#if defined(_WIN32)
+        if (x >= 'A' && x <= 'Z') x = (char)(x - 'A' + 'a');
+        if (y >= 'A' && y <= 'Z') y = (char)(y - 'A' + 'a');
+#endif
+        if (x != y) return 0;
+    }
+    return 1;
+}
+
+int path_relative(const char* dir, const char* target, char* out, size_t cap)
+{
+    if (!dir || !target || !out || cap == 0) return 0;
+    out[0] = 0;
+    const char *dp = dir, *tp = target, *ds, *ts;
+    size_t dn, tn;
+    int shared = 0;
+    for (;;) {
+        const char* dsave = dp; const char* tsave = tp;
+        int hd = next_comp(&dp, &ds, &dn), ht = next_comp(&tp, &ts, &tn);
+        if (!hd || !ht || !comp_eq(ds, dn, ts, tn)) { dp = dsave; tp = tsave; break; }
+        shared++;
+    }
+    if (shared == 0) { snprintf(out, cap, "%s", target); return 0; }
+    size_t o = 0;
+    while (next_comp(&dp, &ds, &dn)) {
+        if (o + 3 >= cap) return 0;
+        memcpy(out + o, "../", 3); o += 3;
+    }
+    int first = 1;
+    while (next_comp(&tp, &ts, &tn)) {
+        if (o + tn + 2 >= cap) return 0;
+        if (!first) out[o++] = '/';
+        memcpy(out + o, ts, tn); o += tn;
+        first = 0;
+    }
+    out[o] = 0;
+    return 1;
 }
 
 int path_resolves_under(const char* path, const char* root)

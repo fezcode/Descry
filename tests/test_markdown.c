@@ -141,8 +141,60 @@ static void test_wiki_links_still_parse(void)
     md_doc_free(&d);
 }
 
+/* Collect the src strings of every LINE_IMAGE, '|'-joined. */
+static void images_of(const MdDoc* d, char* out, size_t cap)
+{
+    out[0] = 0;
+    size_t o = 0;
+    for (size_t i = 0; i < d->line_count; ++i) {
+        const MdLine* l = &d->lines[i];
+        if (l->kind != LINE_IMAGE) continue;
+        int w = snprintf(out + o, cap - o, "%s%.*s", o ? "|" : "", (int)l->len, d->data + l->start);
+        if (w < 0 || (size_t)w >= cap - o) break;
+        o += (size_t)w;
+    }
+}
+
+static void test_image_embeds(void)
+{
+    char got[512];
+    MdDoc d = parse("Before ![[pic.png]] after.\n");
+    images_of(&d, got, sizeof got);
+    assert(strcmp(got, MD_EMBED_MARK "pic.png") == 0);
+    assert(d.wiki_count == 0);                 /* not left behind as a wiki link */
+    md_doc_free(&d);
+
+    /* sub path, size alias, spaces */
+    d = parse("![[shots/My Pic.JPG|300]]\n");
+    images_of(&d, got, sizeof got);
+    assert(strcmp(got, MD_EMBED_MARK "shots/My Pic.JPG") == 0);
+    md_doc_free(&d);
+
+    /* two on a line, and a regular ![](...) alongside */
+    d = parse("![[a.png]] and ![[b.svg]] and ![](c.png)\n");
+    images_of(&d, got, sizeof got);
+    assert(strcmp(got, MD_EMBED_MARK "a.png|" MD_EMBED_MARK "b.svg|c.png") == 0);
+    md_doc_free(&d);
+
+    /* a note embed is not an image; code is never touched */
+    d = parse("![[Some Note]] and `![[x.png]]`\n\n```\n![[y.png]]\n```\n");
+    images_of(&d, got, sizeof got);
+    assert(got[0] == 0);
+    md_doc_free(&d);
+
+    /* unterminated, or broken across lines: plain text */
+    d = parse("![[pic.png\n]]\n");
+    images_of(&d, got, sizeof got);
+    assert(got[0] == 0);
+    md_doc_free(&d);
+
+    assert(md_has_image_ext("x.PNG", 5) && md_has_image_ext("a.jpeg", 6));
+    assert(!md_has_image_ext("png", 3) && !md_has_image_ext("note.md", 7));
+}
+
 int main(void)
 {
+    test_image_embeds();
     test_basic();
     test_two_on_one_line();
     test_nested_path();

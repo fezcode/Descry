@@ -20,7 +20,8 @@ typedef enum {
     LINE_LIST_TASK_OPEN,    /* `- [ ] ...` */
     LINE_LIST_TASK_DONE,    /* `- [x] ...` */
     LINE_BLANK,
-    LINE_IMAGE,    /* data[start..start+len) holds the src/path string */
+    LINE_IMAGE,    /* data[start..start+len) holds the src/path string;
+                    * a leading MD_EMBED_MARK means an ![[embed]] name */
     /* Table rows. Cells inside data[start..start+len) are tab-separated.
      * align[i] is 'l' / 'c' / 'r' for columns 0..7. The renderer detects
      * consecutive TABLE_HEAD/ROW lines as a single table and computes
@@ -122,6 +123,13 @@ typedef struct {
 } MdDoc;
 
 int  md_doc_parse(const char* src, size_t src_len, MdDoc* out);
+
+/* First byte of a LINE_IMAGE src that came from an Obsidian `![[name]]`
+ * embed: the rest is a file name to look up in the vault, not a path. */
+#define MD_EMBED_MARK "\x01"
+
+/* 1 if name[0..n) ends in an image extension (.png .jpg .svg ...). */
+int  md_has_image_ext(const char* name, size_t n);
 void md_doc_free (MdDoc* d);
 
 #endif

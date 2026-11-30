@@ -85,6 +85,24 @@ preview rendering, plugin host — without the Electron tax.
   dictionary-driven red squiggles under unknown words in the editor.
   Points at a system word list or your own `dictionary_path`; "Add to
   dictionary" remembers words in `data/.dictionary_user`.
+- **Paste images** — Ctrl+V with an image on the clipboard (a screenshot,
+  "Copy image" in a browser) saves it as `images/<note>-<time>.png` next to
+  the note and inserts `![](images/...)` on its own line. Text on the
+  clipboard always wins. Linux needs `wl-paste` (Wayland) or `xclip` (X11).
+- **Local images, however they are written** — relative to the note,
+  `%20`-escaped names, a leading `/` for the vault root, and Obsidian's
+  `![[pic.png]]` / `![[pic.png|300]]`, found by name anywhere in the vault.
+- **Path completion** — typing `](` in the editor lists the vault's files as
+  paths relative to the note (only images after `![`); Enter inserts one.
+- **Image files** open in a viewer that shows the size and the `![](...)`
+  line to embed it from a note next to it or at the top of the vault, with
+  a copy button.
+- **Export** — File → Export HTML (Ctrl+Shift+E) writes `note.html`; Export
+  PDF prints that page to `note.pdf` with Edge, Chrome, Chromium or Brave in
+  headless mode (Edge ships with Windows). Without one of those, it writes
+  the HTML and tells you to print it from a browser.
+- **Live sidebar** — files added, renamed or deleted outside Descry
+  (Explorer, Finder, git, sync clients) show up on their own.
 - **Remote images** — `![](https://...)` images (README badges,
   screenshots) are fetched in the background on Windows and cached. Set
   `remote_images = false` in `settings.lua` to never contact a server

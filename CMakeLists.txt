@@ -66,7 +66,9 @@ add_executable(descry
   src/markdown.c
   src/mermaid.c
   src/regex.c
+  src/clipimage.c
   src/pathsafe.c
+  src/pdfexport.c
   src/reveal.c
   src/scriptorium.c
   src/scriptorium_core.c
@@ -80,8 +82,10 @@ if(APPLE)
   # in the tree; ARC keeps their Cocoa objects alive without hand-written
   # retains.
   enable_language(OBJC)
-  target_sources(descry PRIVATE src/macos_menu.m src/macos_window.m)
+  target_sources(descry PRIVATE src/macos_menu.m src/macos_window.m
+                                src/clipimage_mac.m)
   set_source_files_properties(src/macos_menu.m src/macos_window.m
+                              src/clipimage_mac.m
     PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 endif()
 
@@ -202,9 +206,13 @@ if(DESCRY_TESTS)
   target_link_libraries(test_markdown PRIVATE md4c)
   target_link_libraries(test_graph PRIVATE m)
   target_link_libraries(test_lua_sandbox PRIVATE lua_static m)
+  # Clipboard images: DIB parsing + PNG encoding (pure); PDF: the browser
+  # command line. The OS clipboard and the browser itself are not touched.
+  add_executable(test_export tests/test_export.c src/clipimage.c src/pdfexport.c src/pathsafe.c)
+  target_link_libraries(test_export PRIVATE PkgConfig::LIBPNG)
   foreach(t test_tabs test_hoswl test_icons test_reveal test_markdown test_graph
             test_mermaid test_inputfield test_lua_sandbox test_svg_extra
-            test_scriptorium test_vault)
+            test_scriptorium test_vault test_export)
     target_include_directories(${t} PRIVATE src vendor/nanosvg)
     # The tests are written with assert(); Release adds -DNDEBUG, which would
     # compile every check out and leave a test that passes by doing nothing.
@@ -225,4 +233,5 @@ if(DESCRY_TESTS)
   add_test(NAME svg_extra COMMAND test_svg_extra)
   add_test(NAME scriptorium COMMAND test_scriptorium)
   add_test(NAME vault COMMAND test_vault)
+  add_test(NAME export COMMAND test_export)
 endif()

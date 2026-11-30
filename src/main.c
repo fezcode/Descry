@@ -47,6 +47,9 @@
   #include "macos_window.h"
 #endif
 #include "reveal.h"
+#include "pathsafe.h"
+#include "clipimage.h"
+#include "pdfexport.h"
 
 #ifdef _WIN32
   /* Hisashi OS Window Layer client — vendored verbatim from
@@ -2298,6 +2301,156 @@ static void note_stamp_sync(App* a)
     file_stamp(a->note_path, &a->note_mtime, &a->note_size);
 }
 
+/* ------------------------- image path resolution -------------------------
+ * Where the preview looks for a local image `src`, first hit wins:
+ *   1. relative to the note's folder (the Markdown rule)
+ *   2. the same with %XX escapes decoded (VS Code / Typora write my%20pic.png)
+ *   3. relative to the vault root; a leading "/" also means the vault root
+ *      when no such absolute file exists
+ *   4. for an Obsidian ![[name]] embed: any vault file of that name,
+ *      preferring the note's own folder
+ * http(s) URLs pass through to the image cache. Network paths (//host,
+ * \\host) are refused outright: opening one would make Windows hand the
+ * user's login hash to that host just for viewing the note. When nothing
+ * exists, `out` is the note-relative guess (for the "not found" message). */
+static int hex_digit(char c);
+
+static bool rp_exists(const char* p)
+{
+    struct stat st;
+    return p[0] && stat(p, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static void rp_pct_decode(const char* in, char* out, size_t cap)
+{
+    size_t o = 0;
+    for (const char* p = in; *p && o + 1 < cap; ++p) {
+        int h1, h2;
+        if (p[0] == '%' && (h1 = hex_digit(p[1])) >= 0 && (h2 = hex_digit(p[2])) >= 0 &&
+            (h1 | h2) != 0) {
+            out[o++] = (char)(h1 * 16 + h2);
+            p += 2;
+        } else out[o++] = *p;
+    }
+    out[o] = 0;
+}
+
+static void resolve_image_src(App* a, const char* src_in, char* out, size_t cap)
+{
+    out[0] = 0;
+    bool embed = src_in[0] == MD_EMBED_MARK[0];
+    const char* src = embed ? src_in + 1 : src_in;
+    if (!*src) return;
+    if (strncmp(src, "http://", 7) == 0 || strncmp(src, "https://", 8) == 0) {
+        if (!embed) snprintf(out, cap, "%s", src);
+        return;
+    }
+    if ((src[0] == '/' || src[0] == '\\') && (src[1] == '/' || src[1] == '\\')) return;
+
+    char notedir[1024] = "";
+    if (a->note_path) {
+        snprintf(notedir, sizeof notedir, "%s", a->note_path);
+        char* s1 = strrchr(notedir, '/'); char* s2 = strrchr(notedir, '\\');
+        char* last = s1 > s2 ? s1 : s2;
+        if (last) *last = 0; else notedir[0] = 0;
+    }
+    const char* vroot = (a->vault.dir && *a->vault.dir) ? a->vault.dir : NULL;
+    char dec[1024];
+    rp_pct_decode(src, dec, sizeof dec);
+    bool has_dec = strcmp(dec, src) != 0;
+    bool is_abs = src[0] == '/' || src[0] == '\\' || (src[0] && src[1] == ':');
+    char cand[2048];
+
+    if (is_abs) {
+        snprintf(out, cap, "%s", src);
+        if (rp_exists(out)) return;
+        if (has_dec) { snprintf(cand, sizeof cand, "%s", dec); if (rp_exists(cand)) { snprintf(out, cap, "%s", cand); return; } }
+        if (vroot && (src[0] == '/' || src[0] == '\\')) {
+            snprintf(cand, sizeof cand, "%s%s", vroot, src);
+            if (rp_exists(cand)) { snprintf(out, cap, "%s", cand); return; }
+            if (has_dec) { snprintf(cand, sizeof cand, "%s%s", vroot, dec); if (rp_exists(cand)) { snprintf(out, cap, "%s", cand); return; } }
+        }
+        return;
+    }
+
+    const char* bases[2] = { notedir, vroot };
+    const char* names[2] = { src, has_dec ? dec : NULL };
+    snprintf(out, cap, "%s/%s", notedir, src);
+    for (int b = 0; b < 2; ++b) {
+        if (!bases[b] || !bases[b][0]) continue;
+        for (int k = 0; k < 2; ++k) {
+            if (!names[k]) continue;
+            snprintf(cand, sizeof cand, "%s/%s", bases[b], names[k]);
+            if (rp_exists(cand)) { snprintf(out, cap, "%s", cand); return; }
+        }
+    }
+
+    /* ![[name]]: Obsidian finds the file anywhere in the vault by name. */
+    if (embed && !strchr(src, '/') && !strchr(src, '\\')) {
+        int best = -1;
+        for (size_t i = 0; i < a->vault.count; ++i) {
+            const VaultItem* it = &a->vault.items[i];
+            if (it->is_dir || strcasecmp(vault_basename(it->path), src) != 0) continue;
+            size_t dl = strlen(notedir);
+            bool same_dir = dl && strncmp(it->path, notedir, dl) == 0 &&
+                            it->path[dl] == '/' && !strchr(it->path + dl + 1, '/');
+            if (best < 0 || same_dir) best = (int)i;
+            if (same_dir) break;
+        }
+        if (best >= 0) snprintf(out, cap, "%s", a->vault.items[best].path);
+    }
+}
+
+/* `![](target)` for a Markdown file, with <...> around targets that would
+ * otherwise break the link (spaces, parentheses). */
+static void md_image_ref(char* out, size_t cap, const char* target)
+{
+    bool wrap = strpbrk(target, " ()<>") != NULL;
+    snprintf(out, cap, wrap ? "![](<%s>)" : "![](%s)", target);
+}
+
+/* The read-only page shown when an image file is opened: the picture, its
+ * size, and how to embed it from a note -- next to it, and from the vault
+ * root when it lives in a subfolder. The snippets are code blocks, so the
+ * preview's copy button copies them. */
+static void image_view_page(App* a, const char* path, const char* base,
+                            char* body, size_t cap)
+{
+    char ref_here[1200], ref_root[1200] = "", info[160] = "";
+    char here[1100];
+    snprintf(here, sizeof here, "./%s", base);
+    md_image_ref(ref_here, sizeof ref_here, here);
+
+    if (a->vault.dir && *a->vault.dir) {
+        size_t vl = strlen(a->vault.dir);
+        char p[1024];
+        snprintf(p, sizeof p, "%s", path);
+        path_to_forward(p);
+        const char* rel = (strncmp(p, a->vault.dir, vl) == 0 && p[vl] == '/') ? p + vl + 1 : NULL;
+        if (rel && strchr(rel, '/'))          /* in a subfolder: root path differs */
+            md_image_ref(ref_root, sizeof ref_root, rel);
+    }
+
+    int w = 0, h = 0, st = IMG_FAILED;
+    if (a->imgcache) (void)image_cache_get(a->imgcache, path, &w, &h, &st);
+    struct stat sb;
+    double kb = stat(path, &sb) == 0 ? (double)sb.st_size / 1024.0 : -1.0;
+    if (w > 0 && h > 0 && kb >= 0)
+        snprintf(info, sizeof info, "%d \xc3\x97 %d px \xc2\xb7 %.1f %s", w, h,
+                 kb >= 1024.0 ? kb / 1024.0 : kb, kb >= 1024.0 ? "MB" : "KB");
+
+    char self[1200];
+    md_image_ref(self, sizeof self, base);
+    int n = snprintf(body, cap,
+        "# %s\n\n%s\n\n%s%s"
+        "**Use it in a note**\n\n"
+        "From a note in the same folder:\n\n```markdown\n%s\n```\n",
+        base, self, info, info[0] ? "\n\n" : "", ref_here);
+    if (ref_root[0] && n > 0 && (size_t)n < cap)
+        snprintf(body + n, cap - (size_t)n,
+                 "\nFrom a note at the top of the vault:\n\n```markdown\n%s\n```\n", ref_root);
+}
+
 static int load_into_live(App* a, const char* path)
 {
     /* Image file? Synthesize a tiny markdown buffer whose only line is an
@@ -2306,8 +2459,8 @@ static int load_into_live(App* a, const char* path)
      * actual file. */
     if (path_is_image(path)) {
         const char* base = vault_basename(path);
-        char body[1024];
-        snprintf(body, sizeof body, "# %s\n\n![](%s)\n", base, base);
+        char body[4096];
+        image_view_page(a, path, base, body, sizeof body);
         buffer_set_text(&a->buf, body, strlen(body));
         a->buf.dirty = false;
         a->viewing_image = true;
@@ -3047,6 +3200,7 @@ static void app_vault_rescan(App* a)
 /* Forward decl: confirm_discard's event pump calls app_render. */
 static void app_render(App* a);
 static int SDLCALL resize_event_watch(void* userdata, SDL_Event* e);
+static bool any_overlay_active(const App* a);
 static int  settings_persist(App* a);
 static int  overlay_list_scrollbar_geom(int box_x, int box_w,
                                         int rows_top, int rows_bot,
@@ -3071,6 +3225,26 @@ static void delete_prompt(char* out, size_t cap, const char* name,
                           const char* path, int is_dir);
 static bool confirm_action(App* a, const char* title, const char* msg,
                            const char* lab0, const char* lab1);
+
+/* Frame pacing for modal dialogs that poll (confirm, prompt, plugin setup).
+ * They used to redraw every 16 ms for as long as they were open -- 60 full
+ * frames a second of an unchanging dialog, which costs half a core where
+ * rendering is done in software. Now: the first frames when the dialog
+ * opens, after every event, while something animates, and every 250 ms
+ * otherwise (often enough for a text field's caret blink). */
+typedef struct { uint32_t last; int owed; } ModalPace;
+#define MODAL_PACE_INIT { 0, 2 }
+
+static void modal_frame(App* a, ModalPace* p, bool had_event)
+{
+    uint32_t now = SDL_GetTicks();
+    if (had_event) p->owed = 2;
+    if (p->owed > 0 || a->wants_anim_frame || now - p->last >= 250) {
+        if (p->owed > 0) p->owed--;
+        p->last = now;
+        app_render(a);
+    }
+}
 
 /* Count '\n'-separated message lines (treats empty msg as 1). */
 static int confirm_msg_line_count(const App* a)
@@ -3325,9 +3499,11 @@ static int confirm_action_n(App* a, const char* title, const char* msg,
     /* Timeout rather than a bare wait: a prompt can be raised with no user
      * input pending (the external-change watch does exactly that), and a
      * blocking wait would leave it unpainted until the mouse moved. */
+    ModalPace pace = MODAL_PACE_INIT;
     while (a->confirm_choice < 0 && a->running) {
         SDL_Event e;
-        if (SDL_WaitEventTimeout(&e, 16)) {
+        bool got = SDL_WaitEventTimeout(&e, 16) != 0;
+        if (got) {
             switch (e.type) {
                 case SDL_QUIT:
                     a->confirm_choice = 1;
@@ -3370,7 +3546,7 @@ static int confirm_action_n(App* a, const char* title, const char* msg,
                 }
             }
         }
-        app_render(a);
+        modal_frame(a, &pace, got);
     }
 
     a->confirm_active = false;
@@ -5499,9 +5675,11 @@ static bool app_prompt_modal(App* a, const char* title, const char* desc,
     bool had_text_input = SDL_IsTextInputActive();
     SDL_StartTextInput();
 
+    ModalPace pace = MODAL_PACE_INIT;
     while (a->prompt_choice < 0 && a->running) {
         SDL_Event e;
-        if (!SDL_WaitEventTimeout(&e, 16)) { app_render(a); continue; }
+        if (!SDL_WaitEventTimeout(&e, 16)) { modal_frame(a, &pace, false); continue; }
+        pace.owed = 2;
         InputField f = {
             .buf = a->prompt_text, .cap = (int)sizeof a->prompt_text,
             .len = &a->prompt_len, .cursor = &a->prompt_cursor,
@@ -5870,9 +6048,11 @@ static void app_plugin_config_modal(App* a, const char* owner)
     a->pcfg_choice   = -1;
     a->pcfg_btn_hover = -1;
 
+    ModalPace pace = MODAL_PACE_INIT;
     while (a->pcfg_choice < 0 && a->running) {
         SDL_Event e;
-        if (!SDL_WaitEventTimeout(&e, 16)) { app_render(a); continue; }
+        if (!SDL_WaitEventTimeout(&e, 16)) { modal_frame(a, &pace, false); continue; }
+        pace.owed = 2;
         int idx[64];
         int n = pcfg_collect(a, idx, 64);
         if (a->pcfg_selected >= n) a->pcfg_selected = n - 1;
@@ -6148,6 +6328,128 @@ static uint32_t idle_visual_key(const App* a, uint32_t now)
     if (now < a->pcopy_flash_until)                         k |= 4u;
     if (now < a->resize_show_until)                         k |= 8u;
     return k;
+}
+
+/* ---------------------------- vault watcher ------------------------------
+ * Files added, removed or renamed outside Descry (Explorer, Finder, git, a
+ * sync client) show up in the sidebar without a manual refresh.
+ *   Windows       a change notification on the vault tree (names only, so
+ *                 saving a file's contents does not trigger it), debounced
+ *                 so a copy in progress settles first.
+ *   macOS/Linux   every folder's mtime, compared once a second: a folder's
+ *                 mtime changes exactly when an entry in it is added,
+ *                 removed or renamed.
+ * The rescan keeps collapsed folders and the selection (app_vault_rescan),
+ * and waits while an overlay is open or a mouse button is held. */
+static struct {
+    char     dir[1024];          /* vault the watch is armed for */
+    bool     pending;            /* a change was seen, rescan due */
+    uint32_t pending_since;
+    uint32_t next_poll;
+#if defined(_WIN32)
+    HANDLE   h;
+#else
+    struct VwDir { char* path; long long mt; }* snap;
+    size_t   nsnap;
+#endif
+} g_vw;
+
+#if !defined(_WIN32)
+static long long vw_mtime(const char* p)
+{
+    struct stat st;
+    if (stat(p, &st) != 0) return -1;
+#if defined(__APPLE__)
+    return (long long)st.st_mtimespec.tv_sec * 1000000000LL + st.st_mtimespec.tv_nsec;
+#else
+    return (long long)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+#endif
+}
+
+static void vw_snapshot(App* a)
+{
+    for (size_t i = 0; i < g_vw.nsnap; ++i) free(g_vw.snap[i].path);
+    free(g_vw.snap);
+    g_vw.snap = NULL; g_vw.nsnap = 0;
+    size_t cap = 1;
+    for (size_t i = 0; i < a->vault.count; ++i) if (a->vault.items[i].is_dir) cap++;
+    g_vw.snap = calloc(cap, sizeof *g_vw.snap);
+    if (!g_vw.snap) return;
+    g_vw.snap[g_vw.nsnap].path = strdup(a->vault.dir);
+    g_vw.snap[g_vw.nsnap].mt   = vw_mtime(a->vault.dir);
+    g_vw.nsnap++;
+    for (size_t i = 0; i < a->vault.count && g_vw.nsnap < cap; ++i) {
+        if (!a->vault.items[i].is_dir) continue;
+        g_vw.snap[g_vw.nsnap].path = strdup(a->vault.items[i].path);
+        g_vw.snap[g_vw.nsnap].mt   = vw_mtime(a->vault.items[i].path);
+        g_vw.nsnap++;
+    }
+}
+#endif
+
+static void vw_disarm(void)
+{
+#if defined(_WIN32)
+    if (g_vw.h && g_vw.h != INVALID_HANDLE_VALUE) FindCloseChangeNotification(g_vw.h);
+    g_vw.h = NULL;
+#else
+    for (size_t i = 0; i < g_vw.nsnap; ++i) free(g_vw.snap[i].path);
+    free(g_vw.snap);
+    g_vw.snap = NULL; g_vw.nsnap = 0;
+#endif
+    g_vw.dir[0] = 0;
+    g_vw.pending = false;
+}
+
+static void vault_watch_poll(App* a)
+{
+    if (!a->vault.dir || !a->vault.dir[0]) { if (g_vw.dir[0]) vw_disarm(); return; }
+    uint32_t now = SDL_GetTicks();
+    if (strcmp(g_vw.dir, a->vault.dir) != 0) {          /* (re)arm for this vault */
+        vw_disarm();
+        snprintf(g_vw.dir, sizeof g_vw.dir, "%s", a->vault.dir);
+#if defined(_WIN32)
+        wchar_t w[1024];
+        if (MultiByteToWideChar(CP_UTF8, 0, a->vault.dir, -1, w, 1024))
+            g_vw.h = FindFirstChangeNotificationW(w, TRUE,
+                         FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME);
+        if (g_vw.h == INVALID_HANDLE_VALUE) g_vw.h = NULL;
+#else
+        vw_snapshot(a);
+#endif
+        g_vw.next_poll = now + 1000;
+        return;
+    }
+#if defined(_WIN32)
+    if (g_vw.h && WaitForSingleObject(g_vw.h, 0) == WAIT_OBJECT_0) {
+        /* Re-arm first: a change during the rescan must not be missed. */
+        FindNextChangeNotification(g_vw.h);
+        g_vw.pending = true;
+        g_vw.pending_since = now;   /* restart the quiet period */
+    }
+    uint32_t settle = 300;
+#else
+    if (!g_vw.pending && now >= g_vw.next_poll) {
+        g_vw.next_poll = now + 1000;
+        for (size_t i = 0; i < g_vw.nsnap; ++i)
+            if (vw_mtime(g_vw.snap[i].path) != g_vw.snap[i].mt) {
+                g_vw.pending = true;
+                g_vw.pending_since = now;
+                break;
+            }
+    }
+    uint32_t settle = 200;
+#endif
+    if (!g_vw.pending || now - g_vw.pending_since < settle) return;
+    /* Not under the user's hands: an open list or a drag holds indices
+     * into the vault items a rescan would replace. */
+    if (any_overlay_active(a) || (SDL_GetMouseState(NULL, NULL) & SDL_BUTTON_LMASK)) return;
+    g_vw.pending = false;
+    app_vault_rescan(a);
+#if !defined(_WIN32)
+    vw_snapshot(a);
+#endif
+    g_redraw = true;
 }
 
 static int app_init(App* a, const char* note_path_arg)
@@ -7145,35 +7447,10 @@ static void render_line(App* a, const MdLine* line, int* y_inout, bool draw)
         memcpy(src, a->doc.data + line->start, n);
         src[n] = 0;
 
-        /* http(s):// → pass the URL straight through (the image cache fetches
-         * it on a background thread). Otherwise resolve a filesystem path
-         * relative to the note. */
         char path[2048];
-        int is_url = (strncmp(src, "http://", 7) == 0 ||
-                      strncmp(src, "https://", 8) == 0);
-        if (is_url) {
-            snprintf(path, sizeof path, "%s", src);
-        } else if ((src[0] == '/' || src[0] == '\\') &&
-                   (src[1] == '/' || src[1] == '\\')) {
-            /* //host/share or \\host\share (also \\?\ and \\.\): a network
-             * path. Opening it would make Windows connect to that host and
-             * offer the user's login hash, just from viewing the note. */
-            path[0] = 0;
-        } else {
-            int is_abs = (src[0] == '/' || src[0] == '\\' ||
-                          (n >= 2 && src[1] == ':'));
-            if (is_abs) {
-                snprintf(path, sizeof path, "%s", src);
-            } else {
-                char dir[1024];
-                snprintf(dir, sizeof dir, "%s", a->note_path ? a->note_path : "");
-                char* slash = strrchr(dir, '/');
-                char* bs    = strrchr(dir, '\\');
-                char* last  = slash > bs ? slash : bs;
-                if (last) *last = 0; else dir[0] = 0;
-                snprintf(path, sizeof path, "%s/%s", dir, src);
-            }
-        }
+        resolve_image_src(a, src, path, sizeof path);
+        /* An ![[embed]] reports its name, not the marker byte. */
+        if (src[0] == MD_EMBED_MARK[0]) memmove(src, src + 1, strlen(src));
 
         int img_w = 0, img_h = 0, img_status = IMG_FAILED;
         SDL_Texture* tex = path[0] ? image_cache_get(a->imgcache, path,
@@ -7196,7 +7473,7 @@ static void render_line(App* a, const MdLine* line, int* y_inout, bool draw)
             char placeholder[1200];
             if (img_status == IMG_LOADING)
                 snprintf(placeholder, sizeof placeholder, "[loading image… %s]", src);
-            else if (is_url)
+            else if (strncmp(src, "http://", 7) == 0 || strncmp(src, "https://", 8) == 0)
                 snprintf(placeholder, sizeof placeholder, "[image failed: %s]", src);
             else
                 snprintf(placeholder, sizeof placeholder, "[image not found: %s]", src);
@@ -12038,6 +12315,8 @@ static void action_toggle_spellcheck(App* a);
 static void action_keybindings   (App* a);
 static void action_colors        (App* a);
 static void action_reload_file   (App* a);
+static void action_export_html   (App* a);
+static void action_export_pdf    (App* a);
 static void action_associate_md  (App* a);
 
 static const MenuItem MENU_FILE[] = {
@@ -12047,6 +12326,8 @@ static const MenuItem MENU_FILE[] = {
     { "Quick switch",       "Ctrl+P",       action_quick_switch },
     { "Save",               "Ctrl+S",       action_save },
     { "Save As\xe2\x80\xa6","Ctrl+Shift+S", action_save_as },
+    { "Export HTML",        "Ctrl+Shift+E", action_export_html },
+    { "Export PDF",         NULL,           action_export_pdf },
     { "Reload from disk",   NULL,           action_reload_file },
     { "Associate .md files\xe2\x80\xa6", NULL, action_associate_md },
     { "Quit",               "Ctrl+Q",       action_quit },
@@ -19371,8 +19652,95 @@ static void edit_cut(App* a)
     buffer_delete_selection(&a->buf);
 }
 
+static void app_vault_rescan(App* a);
+static bool path_is_planted_link(const char* path);
+
+/* Ctrl+V with an image (and no text) on the clipboard: save it as
+ * `images/<note>-YYYYMMDD-HHMMSS.png` next to the open note and link it
+ * on a line of its own. Returns true when the paste was handled (done, or
+ * refused with a notice). */
+static bool paste_image_into_note(App* a)
+{
+    size_t n = 0;
+    unsigned char* png = clipboard_image_png(&n);
+    if (!png) return false;
+    if (a->viewing_image || !a->note_path || !*a->note_path ||
+        strcmp(a->note_path, "(unsaved)") == 0 || strcmp(a->note_path, "(welcome)") == 0) {
+        free(png);
+        notify_now(a, "Save the note first: a pasted image goes in an images folder next to it.", 4500);
+        return true;
+    }
+    char dir[1024], stem[256];
+    snprintf(dir, sizeof dir, "%s", a->note_path);
+    char* s1 = strrchr(dir, '/'); char* s2 = strrchr(dir, '\\');
+    char* sep = s1 > s2 ? s1 : s2;
+    const char* base = sep ? sep + 1 : dir;
+    snprintf(stem, sizeof stem, "%s", base);
+    {   /* note name without .md, reduced to characters safe in a link */
+        size_t sl = strlen(stem);
+        if (sl > 3 && strcasecmp(stem + sl - 3, ".md") == 0) stem[sl - 3] = 0;
+        for (char* p = stem; *p; ++p) {
+            unsigned char c = (unsigned char)*p;
+            if (!(isalnum(c) || c == '-' || c == '_' || c >= 0x80)) *p = '-';
+        }
+        if (!stem[0]) snprintf(stem, sizeof stem, "image");
+    }
+    if (sep) *sep = 0; else snprintf(dir, sizeof dir, ".");
+    char imgdir[1100];
+    snprintf(imgdir, sizeof imgdir, "%s/images", dir);
+    mkdir_p(imgdir);
+    struct stat st;
+    if (stat(imgdir, &st) != 0 || !S_ISDIR(st.st_mode) || path_is_planted_link(imgdir)) {
+        free(png);
+        notify_now(a, "Could not create the images folder next to the note.", 4500);
+        return true;
+    }
+    time_t now = time(NULL);
+    struct tm* tm = localtime(&now);
+    char stamp[32] = "image";
+    if (tm) strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", tm);
+    char rel[600], full[1800];
+    FILE* f = NULL;
+    for (int k = 1; k < 100 && !f; ++k) {
+        if (k == 1) snprintf(rel, sizeof rel, "images/%s-%s.png", stem, stamp);
+        else        snprintf(rel, sizeof rel, "images/%s-%s-%d.png", stem, stamp, k);
+        snprintf(full, sizeof full, "%s/%s", dir, rel);
+        if (stat(full, &st) == 0) continue;          /* never overwrite */
+        f = fopen(full, "wb");
+    }
+    if (!f) { free(png); notify_now(a, "Could not write the pasted image.", 4500); return true; }
+    size_t wrote = fwrite(png, 1, n, f);
+    int closed = fclose(f);
+    free(png);
+    if (wrote != n || closed != 0) {
+        remove(full);
+        notify_now(a, "Could not write the pasted image (disk full?).", 4500);
+        return true;
+    }
+
+    /* Images render when they have a line to themselves. */
+    Buffer* b = &a->buf;
+    if (b->sel_anchor >= 0) buffer_delete_selection(b);
+    size_t cur = b->cursor;
+    bool nl_before = cur > 0 && b->data[cur - 1] != '\n';
+    bool nl_after  = cur < b->len && b->data[cur] != '\n' && b->data[cur] != '\r';
+    char ins[700];
+    snprintf(ins, sizeof ins, "%s![](%s)%s", nl_before ? "\n" : "", rel, nl_after ? "\n" : "");
+    buffer_undo_break(b);
+    buffer_insert(b, ins, strlen(ins));
+    buffer_undo_break(b);
+    if (a->vault.dir) app_vault_rescan(a);
+    char msg[700];
+    snprintf(msg, sizeof msg, "pasted image \xe2\x86\x92 %s", rel);
+    notify_now(a, msg, 3500);
+    return true;
+}
+
 static void edit_paste(App* a)
 {
+    /* Text wins: Office and browsers put a picture of copied text on the
+     * clipboard too, and that must not paste as an image. */
+    if (!SDL_HasClipboardText() && paste_image_into_note(a)) return;
     char* t = SDL_GetClipboardText();
     if (!t) return;
     buffer_undo_break(&a->buf);
@@ -20801,6 +21169,28 @@ static void action_goto_line(App* a)
 
 #define WC_WIKI  0
 #define WC_TAG   1
+#define WC_PATH  2      /* `](`: a file path relative to the note */
+
+/* WC_PATH opened after `![...](`: list images only. */
+static bool g_wc_images_only;
+
+/* The open note's folder (forward slashes), or "" when it has none. */
+static void wc_note_dir(const App* a, char* out, size_t cap)
+{
+    out[0] = 0;
+    if (!a->note_path || !*a->note_path || a->note_path[0] == '(') return;
+    snprintf(out, cap, "%s", a->note_path);
+    for (char* p = out; *p; ++p) if (*p == '\\') *p = '/';
+    char* s = strrchr(out, '/');
+    if (s) *s = 0; else out[0] = 0;
+}
+
+/* `target` relative to folder `dir`: "images/a.png", "../other/b.md". */
+static void rel_path_from(const char* dir, const char* target, char* out, size_t cap)
+{
+    (void)path_relative(dir, target, out, cap);
+}
+
 
 #define WC_BOX_W  520
 
@@ -20835,6 +21225,13 @@ static void wc_row_text(const App* a, int i,
         return;
     }
     if (idx < 0 || idx >= (int)a->vault.count) return;
+    if (a->wc_kind == WC_PATH) {
+        char dir[1024];
+        wc_note_dir(a, dir, sizeof dir);
+        rel_path_from(dir, a->vault.items[idx].path, label, label_cap);
+        snprintf(where, where_cap, "%s", a->vault.items[idx].is_image ? "image" : "");
+        return;
+    }
     wc_display_name(a->vault.items[idx].name, label, label_cap);
     vault_relpath(a, a->vault.items[idx].path, where, where_cap);
 }
@@ -20857,6 +21254,19 @@ static void wc_rebuild(App* a)
         for (int i = 0; i < a->tags_count; ++i)
             if (fuzzy_match(a->tags_entries[i].name, q, qlen))
                 a->wc_matches[a->wc_count++] = i;
+    } else if (a->wc_kind == WC_PATH) {
+        char dir[1024], rel[1100];
+        wc_note_dir(a, dir, sizeof dir);
+        /* the typed text may already carry the <...> of a path with spaces */
+        if (qlen && q[0] == '<') { ++q; --qlen; }
+        for (size_t i = 0; i < a->vault.count; ++i) {
+            const VaultItem* it = &a->vault.items[i];
+            if (it->is_dir || (g_wc_images_only && !it->is_image)) continue;
+            if (a->note_path && strcmp(it->path, a->note_path) == 0) continue;
+            rel_path_from(dir, it->path, rel, sizeof rel);
+            if (fuzzy_match(rel, q, qlen))
+                a->wc_matches[a->wc_count++] = (int)i;
+        }
     } else {
         for (size_t i = 0; i < a->vault.count; ++i) {
             if (a->vault.items[i].is_dir || a->vault.items[i].is_other) continue;
@@ -20903,6 +21313,18 @@ static void wc_select(App* a)
     size_t typed = (a->buf.cursor > a->wc_anchor)
                    ? a->buf.cursor - a->wc_anchor : 0;
     for (size_t i = 0; i < typed; ++i) buffer_delete_back(&a->buf);
+    if (a->wc_kind == WC_PATH) {
+        /* A path with spaces or parentheses needs <...> to stay one link. */
+        char ins[600];
+        snprintf(ins, sizeof ins, strpbrk(disp, " ()<>") ? "<%s>" : "%s", disp);
+        buffer_insert(&a->buf, ins, strlen(ins));
+        if (a->buf.cursor < a->buf.len && a->buf.data[a->buf.cursor] == ')') {
+            a->buf.cursor += 1;
+            a->buf.sel_anchor = -1;
+        }
+        wc_close(a);
+        return;
+    }
     buffer_insert(&a->buf, disp, strlen(disp));
     if (a->wc_kind == WC_WIKI &&
         a->buf.cursor + 2 <= a->buf.len &&
@@ -20940,8 +21362,10 @@ static void render_wiki_complete(App* a)
     overlay_card(a, box);
 
     if (a->wc_count == 0) {
-        const char* msg = a->wc_kind == WC_TAG ? "No matching tags"
-                                               : "No matching notes";
+        const char* msg = a->wc_kind == WC_TAG  ? "No matching tags"
+                        : a->wc_kind == WC_PATH ? (g_wc_images_only ? "No matching images"
+                                                                    : "No matching files")
+                                                : "No matching notes";
         font_draw_line(a->font_ide, msg, strlen(msg),
                        box_x + 12, box_y + 6 + font_ascent(a->font_ide),
                        a->fg_muted);
@@ -22390,48 +22814,51 @@ static void html_drop_unsafe_urls(char* s)
 /* Render the current buffer to HTML next to the source: `note.md` →
  * `note.html`. Wraps the body in a minimal <html><body> shell so the
  * file opens cleanly in a browser. Notifies the user with the result. */
-static void action_export_html(App* a)
+/* True when the open note lives in a file (export needs a folder to write
+ * next to, and a name to derive the output from). */
+static bool note_has_file(const App* a)
 {
-    if (!a->note_path || !*a->note_path ||
-        strcmp(a->note_path, "(unsaved)") == 0 ||
-        strcmp(a->note_path, "(welcome)") == 0)
-    {
-        app_notify(a, "save the note first, then export");
-        return;
-    }
-    char out[700];
-    snprintf(out, sizeof out, "%s", a->note_path);
-    size_t n = strlen(out);
-    if (n > 3 && strcmp(out + n - 3, ".md") == 0) {
-        out[n - 3] = 0;     /* drop ".md", we'll append ".html" */
-    }
-    size_t outn = strlen(out);
-    if (outn + 6 < sizeof out) snprintf(out + outn, sizeof out - outn, ".html");
+    return a->note_path && *a->note_path &&
+           strcmp(a->note_path, "(unsaved)") != 0 &&
+           strcmp(a->note_path, "(welcome)") != 0;
+}
 
-    /* Never write through a link someone planted where note.html goes. */
+/* `note.md` -> `note.<ext>` beside it (any other name just gets .<ext>). */
+static void note_sibling_path(const App* a, const char* ext, char* out, size_t cap)
+{
+    snprintf(out, cap, "%s", a->note_path);
+    size_t n = strlen(out);
+    if (n > 3 && strcasecmp(out + n - 3, ".md") == 0) out[n - 3] = 0;
+    size_t on = strlen(out);
+    snprintf(out + on, cap - on, ".%s", ext);
+}
+
+/* An existing `path` that is a link or not a plain file: never write through
+ * something planted where an export goes. */
+static bool path_is_planted_link(const char* path)
+{
 #if defined(_WIN32)
-    {
-        DWORD at = GetFileAttributesA(out);
-        if (at != INVALID_FILE_ATTRIBUTES && (at & FILE_ATTRIBUTE_REPARSE_POINT)) {
-            app_notify(a, "export failed: the .html target is a link");
-            return;
-        }
-    }
+    DWORD at = GetFileAttributesA(path);
+    return at != INVALID_FILE_ATTRIBUTES && (at & FILE_ATTRIBUTE_REPARSE_POINT);
 #else
-    {
-        struct stat lst;
-        if (lstat(out, &lst) == 0 && !S_ISREG(lst.st_mode)) {
-            app_notify(a, "export failed: the .html target is not a regular file");
-            return;
-        }
-    }
+    struct stat lst;
+    return lstat(path, &lst) == 0 && !S_ISREG(lst.st_mode);
 #endif
+}
+
+/* Write the open note as a standalone HTML page to `out`. 0 on success,
+ * otherwise a message in `err`. Shared by HTML and PDF export, so a PDF is
+ * exactly the HTML page printed. */
+static int export_html_to(App* a, const char* out, char* err, size_t errcap)
+{
+    if (path_is_planted_link(out)) {
+        snprintf(err, errcap, "the target is a link, not a file: %s", out);
+        return -1;
+    }
     FILE* f = fopen(out, "wb");
     if (!f) {
-        char msg[800];
-        snprintf(msg, sizeof msg, "export failed: cannot write %s", out);
-        app_notify(a, msg);
-        return;
+        snprintf(err, errcap, "cannot write %s", out);
+        return -1;
     }
     /* The title is a filename: escape it like any other text. */
     fputs("<!doctype html>\n<html><head>\n<meta charset=\"utf-8\">\n", f);
@@ -22440,7 +22867,7 @@ static void action_export_html(App* a)
      * on* handlers, javascript: links -- no frames, no forms that submit,
      * no <base> that re-points the page's links. */
     fputs("<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; "
-          "img-src * data:; style-src 'unsafe-inline'; form-action 'none'; "
+          "img-src * data: file:; style-src 'unsafe-inline'; form-action 'none'; "
           "base-uri 'none'\">\n<title>", f);
     for (const char* t = vault_basename(a->note_path); *t; ++t) {
         switch (*t) {
@@ -22458,6 +22885,11 @@ static void action_export_html(App* a)
         "code,pre{font-family:Consolas,monospace;background:#f3f3f3;}"
         "pre{padding:.5em;overflow:auto;}"
         "blockquote{border-left:4px solid #ccc;padding-left:.8em;color:#555;}"
+        "img{max-width:100%;height:auto;}"
+        "table{border-collapse:collapse;}th,td{border:1px solid #ccc;padding:.3em .6em;}"
+        "@page{margin:16mm;}"
+        "@media print{body{max-width:none;margin:0;}pre{white-space:pre-wrap;}"
+        "h1,h2,h3{break-after:avoid;}img,pre,table{break-inside:avoid;}}"
         "</style>\n</head>\n<body>\n");
 
     HtmlOut body = { 0 };
@@ -22473,12 +22905,128 @@ static void action_export_html(App* a)
     }
     free(body.p);
     fprintf(f, "\n</body>\n</html>\n");
-    fclose(f);
+    if (fclose(f) != 0 && rc == 0) {
+        snprintf(err, errcap, "could not finish writing %s", out);
+        return -1;
+    }
+    if (rc != 0) { snprintf(err, errcap, "markdown render failed (md4c err %d)", rc); return -1; }
+    return 0;
+}
 
-    char msg[800];
-    if (rc == 0) snprintf(msg, sizeof msg, "exported \xe2\x86\x92 %s", out);
-    else         snprintf(msg, sizeof msg, "export failed (md4c err %d)", rc);
+static void action_export_html(App* a)
+{
+    if (!note_has_file(a)) { app_notify(a, "save the note first, then export"); return; }
+    char out[1024], err[1200], msg[1300];
+    note_sibling_path(a, "html", out, sizeof out);
+    if (export_html_to(a, out, err, sizeof err) == 0)
+        snprintf(msg, sizeof msg, "exported \xe2\x86\x92 %s", out);
+    else
+        snprintf(msg, sizeof msg, "export failed: %s", err);
     app_notify(a, msg);
+}
+
+/* ---- PDF: the HTML export, printed by a headless browser ------------------
+ * The print runs on a worker thread (a browser takes a second or three) and
+ * reports back through an SDL user event, handled at the top of app_event. */
+typedef struct {
+    char browser[1024], html[1100], pdf[1024], profile[1100];
+    char err[300];
+    int  rc;
+} PdfJob;
+
+static Uint32 g_pdf_event = (Uint32)-1;
+static bool   g_pdf_busy;
+
+static int pdf_worker(void* ud)
+{
+    PdfJob* j = (PdfJob*)ud;
+    j->rc = pdf_print(j->browser, j->html, j->pdf, j->profile, 90000,
+                      j->err, sizeof j->err);
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = g_pdf_event;
+    ev.user.data1 = j;
+    SDL_PushEvent(&ev);
+    return 0;
+}
+
+static void pdf_job_done(App* a, PdfJob* j)
+{
+    remove(j->html);                     /* the temporary page */
+    char msg[1400];
+    if (j->rc == 0) snprintf(msg, sizeof msg, "exported \xe2\x86\x92 %s", j->pdf);
+    else            snprintf(msg, sizeof msg, "PDF export failed: %s", j->err);
+    notify_now(a, msg, j->rc == 0 ? 4000 : 6000);
+    free(j);
+    g_pdf_busy = false;
+}
+
+static void action_export_pdf(App* a)
+{
+    if (!note_has_file(a)) { app_notify(a, "save the note first, then export"); return; }
+    if (g_pdf_busy) { app_notify(a, "a PDF export is already running"); return; }
+    PdfJob* j = calloc(1, sizeof *j);
+    if (!j) return;
+    char err[1200], msg[1400];
+    if (!pdf_find_browser(j->browser, sizeof j->browser)) {
+        /* No browser to print with: leave the HTML, which any browser can
+         * print to PDF by hand. */
+        char out[1024];
+        note_sibling_path(a, "html", out, sizeof out);
+        if (export_html_to(a, out, err, sizeof err) == 0)
+            snprintf(msg, sizeof msg,
+                     "PDF needs Edge, Chrome, Chromium or Brave. Exported %s instead; "
+                     "open it and print to PDF.", out);
+        else
+            snprintf(msg, sizeof msg, "export failed: %s", err);
+        notify_now(a, msg, 7000);
+        free(j);
+        return;
+    }
+    note_sibling_path(a, "pdf", j->pdf, sizeof j->pdf);
+    if (path_is_planted_link(j->pdf)) {
+        snprintf(msg, sizeof msg, "PDF export failed: the target is a link, not a file: %s", j->pdf);
+        app_notify(a, msg);
+        free(j);
+        return;
+    }
+    /* The page is written next to the note (so relative image paths resolve)
+     * under a dot-name the sidebar skips, and removed when the print ends. */
+    {
+        char dir[1024];
+        snprintf(dir, sizeof dir, "%s", a->note_path);
+        char* s1 = strrchr(dir, '/'); char* s2 = strrchr(dir, '\\');
+        char* sep = s1 > s2 ? s1 : s2;
+        const char* base = sep ? sep + 1 : dir;
+        char name[600];
+        snprintf(name, sizeof name, ".%s.descry-print.html", base);
+        if (sep) { *sep = 0; snprintf(j->html, sizeof j->html, "%s/%s", dir, name); }
+        else     snprintf(j->html, sizeof j->html, "%s", name);
+    }
+    if (export_html_to(a, j->html, err, sizeof err) != 0) {
+        snprintf(msg, sizeof msg, "PDF export failed: %s", err);
+        app_notify(a, msg);
+        free(j);
+        return;
+    }
+    /* A private browser profile in Descry's own data folder: the user's
+     * browser session, extensions and open windows are never involved. */
+    snprintf(j->profile, sizeof j->profile, "%s", g_settings_path);
+    {
+        char* s1 = strrchr(j->profile, '/'); char* s2 = strrchr(j->profile, '\\');
+        char* sep = s1 > s2 ? s1 : s2;
+        if (sep) *sep = 0; else snprintf(j->profile, sizeof j->profile, ".");
+        size_t pl = strlen(j->profile);
+        snprintf(j->profile + pl, sizeof j->profile - pl, "/pdf-profile");
+        mkdir_p(j->profile);
+    }
+    if (g_pdf_event == (Uint32)-1) g_pdf_event = SDL_RegisterEvents(1);
+    if (g_pdf_event == (Uint32)-1) { remove(j->html); free(j); app_notify(a, "PDF export failed: no event slot"); return; }
+    SDL_Thread* t = SDL_CreateThread(pdf_worker, "pdf-export", j);
+    if (!t) { remove(j->html); free(j); app_notify(a, "PDF export failed: no worker thread"); return; }
+    SDL_DetachThread(t);
+    g_pdf_busy = true;
+    notify_now(a, "exporting PDF\xe2\x80\xa6", 3000);
 }
 
 /* Open today's daily note. Path is `<vault>/daily/YYYY-MM-DD.md`; the
@@ -22557,6 +23105,7 @@ static const ActionEntry ACTIONS[] = {
     { "graph",           "Navigation", action_graph           },
     { "daily_note",      "Navigation", action_daily           },
     { "export_html",     "File",       action_export_html     },
+    { "export_pdf",      "File",       action_export_pdf      },
     { "align_table",     "Edit",       action_align_table     },
     { "convert_eol",     "Edit",       action_convert_eol     },
 
@@ -22762,6 +23311,10 @@ static void build_keystr(SDL_Keycode k, int mod, char* out, size_t outlen)
 
 static void app_event(App* a, const SDL_Event* e)
 {
+    if (g_pdf_event != (Uint32)-1 && e->type == g_pdf_event) {
+        pdf_job_done(a, (PdfJob*)e->user.data1);
+        return;
+    }
     int line_px   = font_line_height(a->font_ide);
     int page_step = viewport_h(a) - line_px;
     if (page_step < line_px) page_step = line_px;
@@ -24495,13 +25048,39 @@ static void app_event(App* a, const SDL_Event* e)
                     edit_cursor_screen_pos(a, &cx, &cy);
                     wc_open_at_cursor(a, cx, cy, WC_TAG);
                 }
+                /* `](` (the `(` auto-pairs, so the caret sits in `](|)`):
+                 * complete a file path relative to the note -- images only
+                 * when the link is an image, `![...](`. */
+                else if (!a->wc_active && tn == 1 && t[0] == '(' &&
+                         a->buf.cursor >= 2 &&
+                         a->buf.data[a->buf.cursor - 2] == ']' &&
+                         a->note_path && a->note_path[0] && a->note_path[0] != '(')
+                {
+                    size_t k = a->buf.cursor - 2, depth = 0;
+                    bool found = false;
+                    while (k > 0) {
+                        --k;
+                        char ch = a->buf.data[k];
+                        if (ch == '\n') break;
+                        if (ch == ']') depth++;
+                        else if (ch == '[') { if (depth == 0) { found = true; break; } depth--; }
+                    }
+                    if (found) {
+                        g_wc_images_only = k > 0 && a->buf.data[k - 1] == '!';
+                        int cx, cy;
+                        edit_cursor_screen_pos(a, &cx, &cy);
+                        wc_open_at_cursor(a, cx, cy, WC_PATH);
+                    }
+                }
                 else if (a->wc_active) {
                     /* The caret moved before the anchor, or the user typed
                      * something the relation can't contain — the wiki
                      * closer, or any byte a tag name can't hold. Otherwise
                      * just refresh the filter from buf[anchor..cursor]. */
                     bool broke = (tn == 1 && t[0] == '\n');
-                    if (a->wc_kind == WC_TAG)
+                    if (a->wc_kind == WC_PATH)
+                        broke = broke || (tn == 1 && t[0] == ')');
+                    else if (a->wc_kind == WC_TAG)
                         broke = broke ||
                                 (tn == 1 &&
                                  !tag_is_body_byte((unsigned char)t[0]));
@@ -25255,6 +25834,7 @@ int main(int argc, char** argv)
         }
         drop_flush(&app);     /* prompt + copy any OS file-drop, once per drop */
         fs_watch_poll(&app);  /* did anyone else rewrite the open file? */
+        vault_watch_poll(&app); /* files added/removed/renamed outside Descry */
 #if defined(__APPLE__)
         native_menu_flush(&app);   /* run anything picked from the menu bar */
 #endif
