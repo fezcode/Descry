@@ -847,6 +847,10 @@ typedef struct {
     SDL_Color fg_status;
     SDL_Color bg_selection;
     SDL_Color fg_cursor;
+    /* Optional extras a theme can switch on (THEME_* in main.c). Tags use
+     * fg_tag only when the theme sets THEME_TAG_COLOR; else fg_link. */
+    SDL_Color fg_tag;
+    unsigned  theme_flags;
 
     bool running;
 } App;

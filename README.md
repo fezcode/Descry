@@ -188,6 +188,13 @@ fonts. Pick **Scriptorium** under Settings → Theme.
 
 ![Scriptorium theme, live preview split](docs/screenshots/scriptorium-split.png)
 
+### Ember theme
+
+The editor from [fezcode.com/projects/descry](https://fezcode.com/projects/descry/):
+near-black warm ink, cream text, ember-orange links with a dotted underline,
+teal `#tag` chips and inline code on chips. Pick **Ember** under
+Settings → Theme.
+
 ---
 
 ## Stack

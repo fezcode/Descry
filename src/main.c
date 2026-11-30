@@ -370,8 +370,22 @@ typedef struct {
     SDL_Color bg_sidebar, bg_sidebar_hover, bg_sidebar_active;
     SDL_Color bg_status, fg_status;
     SDL_Color bg_selection, fg_cursor;
+    /* Optional, zero in most themes: a separate #tag color and THEME_*
+     * flags for the web-style marks (tag/code chips, dotted links). */
+    SDL_Color fg_tag;
+    unsigned  flags;
 } Theme;
 
+enum {
+    THEME_TAG_COLOR  = 1u << 0,   /* tags drawn in fg_tag, not fg_link     */
+    THEME_CHIPS      = 1u << 1,   /* preview #tags and `code` sit on chips */
+    THEME_LINK_DOTS  = 1u << 2,   /* preview links get a dotted underline  */
+    THEME_QUOTE_BAR  = 1u << 3,   /* blockquote bar in the link accent     */
+};
+
+/* Most themes leave the optional fg_tag/flags fields out. */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
 static const Theme g_themes[] = {
     /* --- Core Defaults --- */
     /* 0: Editorial Dark — the default. Warm grays + copper-amber accent. */
@@ -885,6 +899,18 @@ static const Theme g_themes[] = {
     },
 
     /* --- Fezcodex --- */
+    /* Ember — the editor on fezcode.com/projects/descry: near-black
+     * warm ink, cream text, ember-orange links, teal tag chips */
+    { "Ember",
+        { 14,  13,  11, 255}, {232, 222, 202, 255}, {244, 234, 216, 255},
+        {150, 141, 128, 255}, {240, 146,  88, 255},
+        { 32,  30,  27, 255}, { 96,  90,  81, 255},
+        { 11,  10,   9, 255}, { 26,  24,  21, 255}, { 52,  36,  26, 255},
+        { 11,  10,   9, 255}, {128, 120, 108, 255},
+        {240, 146,  88,  70}, {240, 146,  88, 255},
+        { 82, 196, 174, 255},
+        THEME_TAG_COLOR | THEME_CHIPS | THEME_LINK_DOTS | THEME_QUOTE_BAR,
+    },
     /* Knit — fezcodex's hand-knitted sweater: Fair Isle navy wool, cream
      * yarn, wheat and lemon colourwork, poppy-red running stitch */
     { "Knit",
@@ -1369,6 +1395,7 @@ static const Theme g_themes[] = {
         { 25,  55, 110, 180}, {227,  24,  55, 255},
     },
 };
+#pragma GCC diagnostic pop
 #define G_THEME_COUNT ((int)(sizeof g_themes / sizeof g_themes[0]))
 
 /* Look up a theme by name (case-insensitive); -1 if not found. */
@@ -1431,6 +1458,7 @@ static void theme_capture(const App* a, Theme* t)
     t->bg_sidebar_active = a->bg_sidebar_active;
     t->bg_status = a->bg_status; t->fg_status = a->fg_status;
     t->bg_selection = a->bg_selection; t->fg_cursor = a->fg_cursor;
+    t->fg_tag = a->fg_tag; t->flags = a->theme_flags;
 }
 
 /* --- Knit -------------------------------------------------------------- */
@@ -1439,6 +1467,9 @@ static void theme_capture(const App* a, Theme* t)
  * note and every overlay sit on cream felt patches. The "Knit" entry in
  * g_themes is the wool palette (text on wool); KNIT_FELT is the ink-on-felt
  * palette swapped in while the document and overlays draw. */
+/* Most themes leave the optional fg_tag/flags fields out. */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
 static const Theme KNIT_FELT = { "Knit Felt",
     {239, 230, 214, 255}, { 46,  36,  28, 255}, { 29,  22,  16, 255},
     {110,  92,  74, 255}, {138,  53,  41, 255},
@@ -1447,6 +1478,7 @@ static const Theme KNIT_FELT = { "Knit Felt",
     {228, 216, 194, 255}, {110,  92,  74, 255},
     {210, 178, 106, 150}, {195,  32,  43, 255},
 };
+#pragma GCC diagnostic pop
 
 static bool knit_on(const App* a)
 {
@@ -1478,6 +1510,14 @@ static void theme_set(App* a, const Theme* t)
     a->bg_sidebar_active = t->bg_sidebar_active;
     a->bg_status = t->bg_status; a->fg_status = t->fg_status;
     a->bg_selection = t->bg_selection; a->fg_cursor = t->fg_cursor;
+    a->theme_flags = t->flags;
+    a->fg_tag = (t->flags & THEME_TAG_COLOR) ? t->fg_tag : t->fg_link;
+}
+
+/* The #tag color: the theme's own, else the link color. */
+static SDL_Color tag_color(const App* a)
+{
+    return (a->theme_flags & THEME_TAG_COLOR) ? a->fg_tag : a->fg_link;
 }
 
 /* ----------------------------- font choices ----------------------------- */
@@ -7341,6 +7381,7 @@ static SDL_Color pick_color(const App* a, LineKind kind, unsigned char style)
 {
     if (kind >= LINE_H1 && kind <= LINE_H6) return a->fg_heading;
     if (kind == LINE_CODE)                   return a->fg_muted;
+    if (style & STYLE_TAG)                   return tag_color(a);
     if (style & STYLE_LINK)                  return a->fg_link;
     if (style & STYLE_CODE)                  return a->fg_muted;
     if (kind == LINE_TABLE_HEAD)             return a->fg_heading;
@@ -7376,6 +7417,31 @@ static int styled_run(App* a, LineKind kind,
         int run_w = font_measure(f, p + i, j - i);
         if (draw) {
             SDL_Color c = (dec && dec->has_fg) ? dec->fg : pick_color(a, kind, s);
+            /* Web-style marks, for themes that ask for them. */
+            bool chip = (a->theme_flags & THEME_CHIPS) && kind != LINE_CODE &&
+                        (s & (STYLE_TAG | STYLE_CODE));
+            if (chip && !(dec && dec->has_bg)) {
+                SDL_Color k = (s & STYLE_TAG) ? tag_color(a) : a->fg_muted;
+                int pad = 3;
+                SDL_Rect bg = { x - pad, y_baseline - font_ascent(f) + 1,
+                                run_w + 2 * pad, font_line_height(f) - 1 };
+                SDL_SetRenderDrawBlendMode(a->renderer, SDL_BLENDMODE_BLEND);
+                if (s & STYLE_TAG)
+                    SDL_SetRenderDrawColor(a->renderer, k.r, k.g, k.b, 34);
+                else
+                    SDL_SetRenderDrawColor(a->renderer, a->bg_code.r,
+                                           a->bg_code.g, a->bg_code.b, 255);
+                SDL_RenderFillRect(a->renderer, &bg);
+                if (s & STYLE_CODE) c = a->fg;
+            }
+            if ((a->theme_flags & THEME_LINK_DOTS) && (s & STYLE_LINK) &&
+                !(s & STYLE_TAG) && !(dec && dec->has_ul)) {
+                int uy = y_baseline + 3;
+                SDL_SetRenderDrawBlendMode(a->renderer, SDL_BLENDMODE_BLEND);
+                SDL_SetRenderDrawColor(a->renderer, c.r, c.g, c.b, 200);
+                for (int dx = 0; dx < run_w; dx += 3)
+                    SDL_RenderDrawPoint(a->renderer, x + dx, uy);
+            }
             if (dec && dec->has_bg) {
                 SDL_Rect bg = { x, y_baseline - font_ascent(f),
                                 run_w, font_line_height(f) };
@@ -7500,8 +7566,9 @@ static void render_line(App* a, const MdLine* line, int* y_inout, bool draw)
             }                                                                  \
             if (draw && line->kind == LINE_QUOTE) {                            \
                 SDL_Rect bar = { xL + MARGIN_X - 8, (y_row), 3, lh };          \
-                SDL_SetRenderDrawColor(a->renderer,                            \
-                    a->fg_quote.r, a->fg_quote.g, a->fg_quote.b, 180);         \
+                SDL_Color qb = (a->theme_flags & THEME_QUOTE_BAR)              \
+                               ? a->fg_link : a->fg_quote;                     \
+                SDL_SetRenderDrawColor(a->renderer, qb.r, qb.g, qb.b, 180);    \
                 SDL_RenderFillRect(a->renderer, &bar);                         \
             }                                                                  \
         } while (0)
@@ -7869,7 +7936,7 @@ static int render_frontmatter_pill(App* a, int x_left, int y_top, bool draw)
                 font_draw_line(a->font_body, chip, chiplen,
                                cx + 6,
                                y + font_ascent(a->font_body),
-                               a->fg_link);
+                               tag_color(a));
                 if (a->fm_chip_count <
                     (int)(sizeof a->fm_chip_hits / sizeof a->fm_chip_hits[0]))
                 {
@@ -9441,7 +9508,7 @@ static int edit_line_draw(const App* a, const char* data, size_t len,
         SDL_Color c = color;
         if      (s & ES_CODE)       c = a->fg_muted;
         else if (s & ES_CODE_DELIM) c = a->fg_muted;
-        else if (s & ES_TAG)        c = a->fg_link;
+        else if (s & ES_TAG)        c = tag_color(a);
         font_draw_line(f, data + i, j - i, x, y_baseline, c);
         x += font_measure(f, data + i, j - i);
         i = j;
@@ -16012,6 +16079,8 @@ static void picker_adjust(App* a, int delta)
     *ch = (unsigned char)v;
     /* Mark as custom so the persisted theme name doesn't shadow on reload. */
     a->settings_theme_idx = -1;
+    /* A custom palette is the 14 slots only, as it reloads. */
+    a->theme_flags = 0;
     /* Leaving a named theme can change preview row heights (see theme_apply). */
     for (size_t i = 0; i < a->doc.line_count; ++i)
         a->doc.lines[i].cached_h = -1;
