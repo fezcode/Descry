@@ -85,6 +85,19 @@ preview rendering, plugin host — without the Electron tax.
   dictionary-driven red squiggles under unknown words in the editor.
   Points at a system word list or your own `dictionary_path`; "Add to
   dictionary" remembers words in `data/.dictionary_user`.
+- **Editing comforts** — Ctrl+B / Ctrl+I / Ctrl+` toggle bold, italic and
+  code on the selection (pressing again removes them); Ctrl+K makes a link,
+  taking the URL from the clipboard; pasting a URL over selected text links
+  it. Alt+Up/Down move lines, Shift+Alt+Down duplicates them, Tab and
+  Shift+Tab indent and outdent selections and list items. Each is one undo
+  step. With text selected, the status bar counts its words.
+- **Auto save** (File → Auto Save, off by default) — saves a note a second
+  after you stop typing, when you switch tabs and when Descry loses focus,
+  never over a file that changed on disk meanwhile.
+- **Zoom** — Ctrl+= / Ctrl+- / Ctrl+0 or Ctrl+wheel scale all the text,
+  remembered across launches. **Reopen Closed Tab** (Ctrl+Shift+T) brings
+  back the last tabs you closed. The sidebar's right-click menu copies a
+  file's path, or a link to it (`[[note]]`, `![](images/x.png)`).
 - **Paste images** — Ctrl+V with an image on the clipboard (a screenshot,
   "Copy image" in a browser) saves it as `images/<note>-<time>.png` next to
   the note and inserts `![](images/...)` on its own line. Text on the
@@ -425,6 +438,13 @@ motions the platform reserves it for.
 | Graph view            | Ctrl+Shift+M      |
 | Daily note            | Ctrl+D            |
 | Toggle sidebar        | Ctrl+B            |
+| Bold / Italic / Code  | Ctrl+B (with text selected) / Ctrl+I / Ctrl+` |
+| Link                  | Ctrl+K (uses a URL on the clipboard) |
+| Move line up / down   | Alt+Up / Alt+Down |
+| Duplicate line        | Shift+Alt+Down (Shift+Alt+Up: above) |
+| Indent / outdent      | Tab / Shift+Tab (lists and selections) |
+| Zoom in / out / reset | Ctrl+= / Ctrl+- / Ctrl+0, or Ctrl+wheel |
+| Reopen closed tab     | Ctrl+Shift+T      |
 | Toggle word wrap      | Alt+Z             |
 | Help & Keybindings    | F1                |
 | Settings              | Ctrl+, or F10     |

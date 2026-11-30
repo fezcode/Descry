@@ -413,6 +413,14 @@ typedef struct {
      * via View > Toggle Word Wrap. */
     bool     cfg_edit_wrap;
     bool     cfg_table_wrap;   /* preview: wrap cells of wide tables */
+    bool     cfg_autosave;     /* save a note shortly after typing stops */
+    int      cfg_zoom;         /* points added to every text font size */
+    /* Autosave bookkeeping: the buffer seq last seen, and when it changed. */
+    unsigned long autosave_seq;
+    uint32_t      autosave_ms;
+    /* Recently closed tabs (paths, newest last) for Reopen Closed Tab. */
+    char*    closed_tabs[16];
+    int      closed_tab_count;
     /* macOS only: mirror the menus into the system menu bar and drop the
      * in-app File/Edit/View/Help strip, which is redundant there. The field
      * exists on every platform so the settings plumbing stays uniform; only

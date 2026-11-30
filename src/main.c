@@ -51,6 +51,7 @@
 #include "clipimage.h"
 #include "pdfexport.h"
 #include "dirwatch.h"
+#include "lineops.h"
 
 #ifdef _WIN32
   /* Hisashi OS Window Layer client — vendored verbatim from
@@ -1639,12 +1640,16 @@ static int app_reload_fonts(App* a)
     const char* fpi = a->cfg_font_path_ide[0] ? a->cfg_font_path_ide
                                               : a->cfg_font_path;
     const char* fpm = a->cfg_font_path_mono;
-    int sz  = a->cfg_font_size;
+    /* View zoom adds the same number of points to every text face; the
+     * window chrome (font_ide) keeps its size. */
+    #define ZOOMED(v_) ((v_) + a->cfg_zoom < 6 ? 6 : (v_) + a->cfg_zoom)
+    int sz  = ZOOMED(a->cfg_font_size);
     int szi = a->cfg_font_size_ide;
-    int szm = a->cfg_font_size_mono;
-    int sh1 = a->cfg_font_size_h1;
-    int sh2 = a->cfg_font_size_h2;
-    int sh3 = a->cfg_font_size_h3;
+    int szm = ZOOMED(a->cfg_font_size_mono);
+    int sh1 = ZOOMED(a->cfg_font_size_h1);
+    int sh2 = ZOOMED(a->cfg_font_size_h2);
+    int sh3 = ZOOMED(a->cfg_font_size_h3);
+    #undef ZOOMED
     /* User-chosen base style per slot; the inline bold/italic variants are
      * layered on top so **bold** inside an italic body reads bold-italic. */
     FontStyle sb = (FontStyle)(a->cfg_font_style      & 3);
@@ -2546,9 +2551,33 @@ static void tabs_park_active(App* a)
 
 /* Make tab i active: park the current file, move slot i into the live fields,
  * and reparse the preview for the newly-active document. */
+/* A path that names a real file, not the welcome or unsaved scratch page. */
+static bool path_is_real_note(const char* p)
+{
+    return p && *p && strcmp(p, "(unsaved)") != 0 && strcmp(p, "(welcome)") != 0;
+}
+
+/* Remember a closed tab's file for Reopen Closed Tab (newest last). */
+static void closed_tab_push(App* a, const char* path)
+{
+    if (!path_is_real_note(path)) return;
+    int cap = (int)(sizeof a->closed_tabs / sizeof a->closed_tabs[0]);
+    if (a->closed_tab_count == cap) {
+        free(a->closed_tabs[0]);
+        memmove(a->closed_tabs, a->closed_tabs + 1,
+                (size_t)(cap - 1) * sizeof a->closed_tabs[0]);
+        a->closed_tab_count--;
+    }
+    a->closed_tabs[a->closed_tab_count] = strdup(path);
+    if (a->closed_tabs[a->closed_tab_count]) a->closed_tab_count++;
+}
+
+static void autosave_now(App* a);
+
 static void switch_to_tab(App* a, int i)
 {
     if (i < 0 || i >= a->tabs.count || i == a->tabs.active) return;
+    autosave_now(a);
     nav_sync_current(a);
     tabs_park_active(a);
     tab_load(&a->tabs.items[i], &a->note_path, &a->buf,
@@ -3605,6 +3634,7 @@ static void close_tab(App* a, int i)
     }
 
     bool closed_active = (i == a->tabs.active);
+    closed_tab_push(a, closed_active ? a->note_path : a->tabs.items[i].path);
     int  next = tablist_remove(&a->tabs, i);      /* -1 if list now empty */
 
     if (!closed_active) {
@@ -6585,6 +6615,10 @@ static int app_init(App* a, const char* note_path_arg)
     /* Off by default: a too-wide table scrolls sideways; on, its cells
      * wrap so the table fits the pane. */
     a->cfg_table_wrap = lua_host_cfg_number(a->lua, "table_wrap", 0) != 0;
+    a->cfg_autosave   = lua_host_cfg_number(a->lua, "autosave", 0) != 0;
+    a->cfg_zoom       = (int)lua_host_cfg_number(a->lua, "zoom", 0);
+    if (a->cfg_zoom < -8)  a->cfg_zoom = -8;
+    if (a->cfg_zoom > 24)  a->cfg_zoom = 24;
     /* Defaults on: a Mac app that draws its own menu strip next to the real
      * menu bar looks wrong. The setting is there for anyone who prefers the
      * in-app one. */
@@ -12449,6 +12483,20 @@ static void action_tags          (App* a);
 static void action_graph         (App* a);
 static void action_toggle_spellcheck(App* a);
 static void action_toggle_table_wrap(App* a);
+static void action_bold          (App* a);
+static void action_italic        (App* a);
+static void action_inline_code   (App* a);
+static void action_strikethrough (App* a);
+static void action_insert_link   (App* a);
+static void action_move_line_up  (App* a);
+static void action_move_line_down(App* a);
+static void action_duplicate_line(App* a);
+static void action_duplicate_line_up(App* a);
+static void action_zoom_in       (App* a);
+static void action_zoom_out      (App* a);
+static void action_zoom_reset    (App* a);
+static void action_reopen_closed_tab(App* a);
+static void action_toggle_autosave(App* a);
 static void action_keybindings   (App* a);
 static void action_colors        (App* a);
 static void action_reload_file   (App* a);
@@ -12463,6 +12511,8 @@ static const MenuItem MENU_FILE[] = {
     { "Quick switch",       "Ctrl+P",       action_quick_switch },
     { "Save",               "Ctrl+S",       action_save },
     { "Save As\xe2\x80\xa6","Ctrl+Shift+S", action_save_as },
+    { "Auto Save",          NULL,           action_toggle_autosave },
+    { "Reopen Closed Tab",  "Ctrl+Shift+T", action_reopen_closed_tab },
     { "Export HTML",        "Ctrl+Shift+E", action_export_html },
     { "Export PDF",         NULL,           action_export_pdf },
     { "Reload from disk",   NULL,           action_reload_file },
@@ -12478,6 +12528,13 @@ static const MenuItem MENU_EDIT[] = {
     { "Copy",         "Ctrl+C", action_copy },
     { "Paste",        "Ctrl+V", action_paste },
     { "Select All",   "Ctrl+A", action_select_all },
+    { "Bold",         NULL,     action_bold },
+    { "Italic",       "Ctrl+I", action_italic },
+    { "Inline Code",  "Ctrl+`", action_inline_code },
+    { "Link",         "Ctrl+K", action_insert_link },
+    { "Move Line Up", "Alt+Up", action_move_line_up },
+    { "Move Line Down","Alt+Down", action_move_line_down },
+    { "Duplicate Line","Shift+Alt+Down", action_duplicate_line },
     { "Find",         "Ctrl+F", action_find },
     { "Find / Replace","Ctrl+H",action_find_replace },
     { "Vault Search", NULL,     action_vsearch },
@@ -12490,6 +12547,9 @@ static const MenuItem MENU_VIEW[] = {
     { "Toggle Word Wrap",    "Alt+Z",  action_toggle_wrap },
     { "Wrap Wide Tables",    NULL,     action_toggle_table_wrap },
     { "Toggle Live Preview", "Ctrl+\\",action_toggle_split },
+    { "Zoom In",             "Ctrl+=", action_zoom_in },
+    { "Zoom Out",            "Ctrl+-", action_zoom_out },
+    { "Actual Size",         "Ctrl+0", action_zoom_reset },
     { "Outline Panel",       NULL,     action_outline_pin },
     { "Outline\xe2\x80\xa6",  NULL,     action_outline },
     { "Backlinks\xe2\x80\xa6",NULL,    action_backlinks },
@@ -12585,6 +12645,8 @@ typedef enum {
     CTX_NEW_FILE,
     CTX_NEW_DIR,
     CTX_REVEAL,
+    CTX_COPY_PATH,
+    CTX_COPY_LINK,
     CTX_REFRESH,
     CTX_COUNT,
 } CtxAction;
@@ -12596,6 +12658,8 @@ static const char* CTX_LABELS[CTX_COUNT] = {
     "New file here…",
     "New folder here…",
     REVEAL_MENU_LABEL,
+    "Copy path",
+    "Copy link",
     "Refresh",
 };
 
@@ -12663,12 +12727,14 @@ static int ctx_action_applies(const App* app, CtxAction a)
     const VaultItem* it = &app->vault.items[idx];
     if (it->is_dir) {
         return a == CTX_NEW_FILE || a == CTX_NEW_DIR
-            || a == CTX_RENAME || a == CTX_DELETE || a == CTX_REVEAL;
+            || a == CTX_RENAME || a == CTX_DELETE || a == CTX_REVEAL
+            || a == CTX_COPY_PATH;
     }
     /* file */
     if (a == CTX_OPEN) return !it->is_other;
     return a == CTX_RENAME || a == CTX_DELETE
-        || a == CTX_NEW_FILE || a == CTX_NEW_DIR || a == CTX_REVEAL;
+        || a == CTX_NEW_FILE || a == CTX_NEW_DIR || a == CTX_REVEAL
+        || a == CTX_COPY_PATH || a == CTX_COPY_LINK;
 }
 
 static int ctx_sidebar_visible_count(const App* app)
@@ -13143,6 +13209,7 @@ static int hoswl_row_check(const App* a, int m, int r)
     if (fn == action_toggle_sidebar)    return a->sidebar_open   ? 1 : 0;
     if (fn == action_toggle_wrap)       return a->cfg_edit_wrap  ? 1 : 0;
     if (fn == action_toggle_table_wrap) return a->cfg_table_wrap ? 1 : 0;
+    if (fn == action_toggle_autosave)   return a->cfg_autosave   ? 1 : 0;
     if (fn == action_toggle_split)      return a->split_preview  ? 1 : 0;
     if (fn == action_outline_pin)       return a->outline_pinned ? 1 : 0;
     if (fn == action_toggle_spellcheck) return a->spellcheck_on  ? 1 : 0;
@@ -14024,37 +14091,55 @@ static void ctx_menu_invoke(App* a, CtxAction act)
             reveal_in_file_manager(target, !it || it->is_dir);
             break;
         }
+        case CTX_COPY_PATH: {
+            if (!it) break;
+#if defined(_WIN32)
+            /* Windows tools want backslashes. */
+            char wp[2048];
+            snprintf(wp, sizeof wp, "%s", it->path);
+            for (char* p = wp; *p; ++p) if (*p == '/') *p = '\\';
+            SDL_SetClipboardText(wp);
+#else
+            SDL_SetClipboardText(it->path);
+#endif
+            app_notify(a, "path copied");
+            break;
+        }
+        case CTX_COPY_LINK: {
+            if (!it) break;
+            char link[2300];
+            if (!path_is_image(it->path) && vault_path_openable(it->path)) {
+                char base[512];
+                basename_no_md(it->path, base, sizeof base);
+                snprintf(link, sizeof link, "[[%s]]", base);
+            } else {
+                /* Relative to the open note, or to the vault root. */
+                char dir[2048] = "", rel[2048];
+                if (path_is_real_note(a->note_path)) {
+                    snprintf(dir, sizeof dir, "%s", a->note_path);
+                    char* sl = strrchr(dir, '/');
+                    if (sl) *sl = 0; else dir[0] = 0;
+                } else if (a->vault.dir) {
+                    snprintf(dir, sizeof dir, "%s", a->vault.dir);
+                }
+                if (!dir[0] || path_relative(dir, it->path, rel, sizeof rel) != 0)
+                    snprintf(rel, sizeof rel, "%s", it->path);
+                if (path_is_image(it->path)) {
+                    md_image_ref(link, sizeof link, rel);
+                } else {
+                    bool wrap = strpbrk(rel, " ()<>") != NULL;
+                    snprintf(link, sizeof link, wrap ? "[%s](<%s>)" : "[%s](%s)",
+                             vault_basename(it->path), rel);
+                }
+            }
+            SDL_SetClipboardText(link);
+            char msg[400];
+            snprintf(msg, sizeof msg, "copied %.300s", link);
+            app_notify(a, msg);
+            break;
+        }
         default: break;
     }
-}
-
-/* Wrap the current selection (or a placeholder) with `prefix`/`suffix`. When
- * there's no selection, drops the markers and parks the cursor between them
- * so the user can immediately type the styled text. */
-static void editor_wrap_selection(App* a, const char* prefix, const char* suffix)
-{
-    Buffer* b = &a->buf;
-    size_t plen = strlen(prefix), slen = strlen(suffix);
-    if (buffer_has_selection(b)) {
-        size_t lo, hi;
-        buffer_get_selection(b, &lo, &hi);
-        size_t n = hi - lo;
-        char* sel = (char*)malloc(n + 1);
-        memcpy(sel, b->data + lo, n);
-        sel[n] = 0;
-        buffer_delete_selection(b);
-        buffer_insert(b, prefix, plen);
-        buffer_insert(b, sel, n);
-        buffer_insert(b, suffix, slen);
-        free(sel);
-        buffer_clear_selection(b);
-    } else {
-        buffer_insert(b, prefix, plen);
-        buffer_insert(b, suffix, slen);
-        if (b->cursor >= slen) b->cursor -= slen;
-    }
-    b->dirty = true;
-    buffer_undo_break(b);
 }
 
 /* Prepend `prefix` to the start of every line that intersects the current
@@ -14094,11 +14179,11 @@ static void ed_menu_invoke(App* a, EditorAction act)
         case ED_CUT:     action_cut(a);                                break;
         case ED_COPY:    action_copy(a);                               break;
         case ED_PASTE:   action_paste(a);                              break;
-        case ED_BOLD:    editor_wrap_selection(a, "**", "**");        break;
-        case ED_ITALIC:  editor_wrap_selection(a, "*",  "*");         break;
-        case ED_CODE:    editor_wrap_selection(a, "`",  "`");         break;
-        case ED_STRIKE:  editor_wrap_selection(a, "~~", "~~");        break;
-        case ED_LINK:    editor_wrap_selection(a, "[",  "](url)");    break;
+        case ED_BOLD:    action_bold(a);                               break;
+        case ED_ITALIC:  action_italic(a);                             break;
+        case ED_CODE:    action_inline_code(a);                        break;
+        case ED_STRIKE:  action_strikethrough(a);                      break;
+        case ED_LINK:    action_insert_link(a);                        break;
         case ED_H1:      editor_prepend_lines(a, "# ");               break;
         case ED_H2:      editor_prepend_lines(a, "## ");              break;
         case ED_H3:      editor_prepend_lines(a, "### ");             break;
@@ -15132,6 +15217,10 @@ static int settings_persist(App* a)
             a->cfg_edit_wrap ? "true" : "false");
     fprintf(f, "    table_wrap     = %s,  -- wrap wide tables in preview\n",
             a->cfg_table_wrap ? "true" : "false");
+    fprintf(f, "    autosave       = %s,  -- save a second after typing stops\n",
+            a->cfg_autosave ? "true" : "false");
+    fprintf(f, "    zoom           = %d,  -- added to text sizes (Ctrl+= / Ctrl+-)\n",
+            a->cfg_zoom);
 #if defined(__APPLE__)
     fprintf(f, "    native_menubar = %s,\n",
             a->cfg_native_menubar ? "true" : "false");
@@ -18128,6 +18217,22 @@ static void word_count_str(int words, char* out, size_t cap)
     else           snprintf(out, cap, "%d words \xc2\xb7 %d min read", words, mins);
 }
 
+/* The status bar's count: the whole note's (wd, wl: the text after any
+ * front matter), or while text is selected in the editor, the selection's
+ * words (its character count is already shown at the left). */
+static void status_word_str(const App* a, const char* wd, size_t wl,
+                            char* out, size_t cap)
+{
+    if (a->edit_mode && buffer_has_selection(&a->buf)) {
+        size_t lo, hi;
+        buffer_get_selection(&a->buf, &lo, &hi);
+        int words = buf_word_count(a->buf.data + lo, hi - lo);
+        snprintf(out, cap, "%d word%s selected", words, words == 1 ? "" : "s");
+        return;
+    }
+    word_count_str(buf_word_count(wd, wl), out, cap);
+}
+
 /* A themed 1px frame around the borderless window so it reads as a distinct
  * surface against the desktop. While the user is actively resizing it switches
  * to the accent color and thickens slightly — the live-resize highlight. Drawn
@@ -18473,7 +18578,7 @@ static void render_status(App* a)
             wd += a->fm_body_start;
             wl -= a->fm_body_start;
         }
-        word_count_str(buf_word_count(wd, wl), wc, sizeof wc);
+        status_word_str(a, wd, wl, wc, sizeof wc);
         scr_romanize(wc, rm, sizeof rm);
         rx -= slabel_w(a, rm, SCR_FONT_SMALL);
         slabel(a, rm, SCR_FONT_SMALL, rx, cy, SCR_FADED, SCR_FADED, 0);
@@ -18546,7 +18651,7 @@ static void render_status(App* a)
         wl -= a->fm_body_start;
     }
     char wc[64];
-    word_count_str(buf_word_count(wd, wl), wc, sizeof wc);
+    status_word_str(a, wd, wl, wc, sizeof wc);
     int wc_w = knit ? klabel_w(a, wc, KNIT_FONT_SMALL)
                     : font_measure(a->font_ide, wc, strlen(wc));
     rx -= wc_w;
@@ -19895,6 +20000,26 @@ static void edit_paste(App* a)
     if (!SDL_HasClipboardText() && paste_image_into_note(a)) return;
     char* t = SDL_GetClipboardText();
     if (!t) return;
+    /* A URL pasted over selected text links the text instead of replacing
+     * it -- unless the selection is a URL itself, or spans lines. */
+    if (buffer_has_selection(&a->buf) && lineops_is_url(t) &&
+        !lineops_selection_multiline(&a->buf)) {
+        size_t lo, hi;
+        buffer_get_selection(&a->buf, &lo, &hi);
+        char* s = malloc(hi - lo + 1);
+        bool sel_is_url = false;
+        if (s) {
+            memcpy(s, a->buf.data + lo, hi - lo);
+            s[hi - lo] = 0;
+            sel_is_url = lineops_is_url(s);
+            free(s);
+        }
+        if (!sel_is_url) {
+            lineops_link(&a->buf, t);
+            SDL_free(t);
+            return;
+        }
+    }
     buffer_undo_break(&a->buf);
     if (*t) buffer_insert(&a->buf, t, strlen(t));
     buffer_undo_break(&a->buf);
@@ -22389,6 +22514,117 @@ static void action_toggle_wrap   (App* a) {
     settings_persist(a);
     app_notify(a, a->cfg_edit_wrap ? "word wrap on" : "word wrap off");
 }
+/* ---- editing commands (lineops.c does the text work) ---- */
+
+static bool edit_ready(App* a)
+{
+    if (!a->edit_mode) return false;
+    if (a->viewing_image) { app_notify(a, "image files are view-only"); return false; }
+    return true;
+}
+
+static void edit_done(App* a)
+{
+    update_window_title(a);
+    ensure_cursor_visible(a);
+    bump_blink(a);
+}
+
+static void action_bold(App* a)          { if (edit_ready(a)) { lineops_toggle_wrap(&a->buf, "**"); edit_done(a); } }
+static void action_italic(App* a)        { if (edit_ready(a)) { lineops_toggle_wrap(&a->buf, "*");  edit_done(a); } }
+static void action_inline_code(App* a)   { if (edit_ready(a)) { lineops_toggle_wrap(&a->buf, "`");  edit_done(a); } }
+static void action_strikethrough(App* a) { if (edit_ready(a)) { lineops_toggle_wrap(&a->buf, "~~"); edit_done(a); } }
+
+/* [selection](url): the URL comes from the clipboard when it holds one. */
+static void action_insert_link(App* a)
+{
+    if (!edit_ready(a)) return;
+    char* clip = SDL_HasClipboardText() ? SDL_GetClipboardText() : NULL;
+    lineops_link(&a->buf, (clip && lineops_is_url(clip)) ? clip : NULL);
+    if (clip) SDL_free(clip);
+    edit_done(a);
+}
+
+static void action_move_line_up(App* a)      { if (edit_ready(a) && lineops_move(&a->buf, -1)) edit_done(a); }
+static void action_move_line_down(App* a)    { if (edit_ready(a) && lineops_move(&a->buf, +1)) edit_done(a); }
+static void action_duplicate_line(App* a)    { if (edit_ready(a) && lineops_duplicate(&a->buf, +1)) edit_done(a); }
+static void action_duplicate_line_up(App* a) { if (edit_ready(a) && lineops_duplicate(&a->buf, -1)) edit_done(a); }
+
+/* ---- zoom ---- */
+
+static void zoom_set(App* a, int z)
+{
+    if (z < -8) z = -8;
+    if (z > 24) z = 24;
+    if (z == a->cfg_zoom) return;
+    a->cfg_zoom = z;
+    app_reload_fonts(a);
+    for (size_t i = 0; i < a->doc.line_count; ++i) a->doc.lines[i].cached_h = -1;
+    a->doc_height_px = a->doc_width_px = 0;
+    clamp_scroll(a);
+    if (a->edit_mode) ensure_cursor_visible(a);
+    settings_persist(a);
+    char msg[64];
+    int pct = (a->cfg_font_size + z) * 100 / (a->cfg_font_size > 0 ? a->cfg_font_size : 16);
+    snprintf(msg, sizeof msg, "zoom %d%%", pct);
+    app_notify(a, msg);
+}
+static void action_zoom_in(App* a)    { zoom_set(a, a->cfg_zoom + 1); }
+static void action_zoom_out(App* a)   { zoom_set(a, a->cfg_zoom - 1); }
+static void action_zoom_reset(App* a) { zoom_set(a, 0); }
+
+/* ---- tabs and saving ---- */
+
+static void action_reopen_closed_tab(App* a)
+{
+    while (a->closed_tab_count > 0) {
+        char* p = a->closed_tabs[--a->closed_tab_count];
+        a->closed_tabs[a->closed_tab_count] = NULL;
+        int ok = file_exists(p) ? load_note(a, p) : -1;
+        free(p);
+        if (ok == 0) return;
+    }
+    app_notify(a, "no closed tabs to reopen");
+}
+
+/* Save the open note now if autosave is on and it has unsaved edits --
+ * unless it changed on disk meanwhile (then the "changed outside Descry"
+ * prompt decides, not us). Quiet: the title's dot is the feedback. */
+static void autosave_now(App* a)
+{
+    if (!a->cfg_autosave || !a->buf.dirty || a->viewing_image) return;
+    if (!path_is_real_note(a->note_path)) return;
+    if (strcmp(a->note_path, g_settings_path) == 0) return;   /* half-typed config */
+    long long mt = 0, sz = 0;
+    file_stamp(a->note_path, &mt, &sz);
+    if ((mt || sz) && (mt != a->note_mtime || sz != a->note_size)) return;
+    if (save_note_with_eol(a, a->note_path) == 0) update_window_title(a);
+}
+
+/* From the main loop: autosave a second after the last edit. */
+static void autosave_poll(App* a)
+{
+    if (!a->cfg_autosave) return;
+    uint32_t now = SDL_GetTicks();
+    if (a->buf.seq != a->autosave_seq) {
+        a->autosave_seq = a->buf.seq;
+        a->autosave_ms  = now;
+        return;
+    }
+    if (a->buf.dirty && now - a->autosave_ms >= 1000 && !any_overlay_active(a))
+        autosave_now(a);
+}
+
+static void action_toggle_autosave(App* a)
+{
+    a->cfg_autosave = !a->cfg_autosave;
+    settings_persist(a);
+    if (a->cfg_autosave) autosave_now(a);
+    app_notify(a, a->cfg_autosave
+        ? "auto save on -- notes save a second after you stop typing"
+        : "auto save off");
+}
+
 static void action_toggle_table_wrap(App* a) {
     a->cfg_table_wrap = !a->cfg_table_wrap;
     settings_persist(a);
@@ -23272,6 +23508,20 @@ static const ActionEntry ACTIONS[] = {
     { "toggle_sidebar",  "View",       action_toggle_sidebar  },
     { "toggle_wrap",     "View",       action_toggle_wrap     },
     { "toggle_table_wrap","View",      action_toggle_table_wrap },
+    { "zoom_in",         "View",       action_zoom_in         },
+    { "zoom_out",        "View",       action_zoom_out        },
+    { "zoom_reset",      "View",       action_zoom_reset      },
+    { "bold",            "Edit",       action_bold            },
+    { "italic",          "Edit",       action_italic          },
+    { "inline_code",     "Edit",       action_inline_code     },
+    { "strikethrough",   "Edit",       action_strikethrough   },
+    { "insert_link",     "Edit",       action_insert_link     },
+    { "move_line_up",    "Edit",       action_move_line_up    },
+    { "move_line_down",  "Edit",       action_move_line_down  },
+    { "duplicate_line",  "Edit",       action_duplicate_line  },
+    { "duplicate_line_up","Edit",      action_duplicate_line_up },
+    { "reopen_closed_tab","File",      action_reopen_closed_tab },
+    { "toggle_autosave", "File",       action_toggle_autosave },
     { "toggle_split",    "View",       action_toggle_split    },
     { "toggle_spellcheck","View",      action_toggle_spellcheck },
     { "add_to_dictionary","Edit",      action_add_word_to_dict },
@@ -23331,7 +23581,20 @@ static const struct { const char* keystr; const char* action; } DEFAULT_KEYS[] =
     { "ctrl+,",       "settings"       },
     { "f10",          "settings"       },
     { "f1",           "keybindings"    },
-    { "ctrl+shift+t", "colors"         },
+    { "ctrl+shift+t", "reopen_closed_tab" },
+    { "ctrl+i",       "italic"         },
+    { "ctrl+k",       "insert_link"    },
+    { "ctrl+`",       "inline_code"    },
+    { "alt+up",       "move_line_up"   },
+    { "alt+down",     "move_line_down" },
+    { "shift+alt+down", "duplicate_line" },
+    { "shift+alt+up", "duplicate_line_up" },
+    { "ctrl+=",       "zoom_in"        },
+    { "ctrl+shift+=", "zoom_in"        },
+    { "ctrl+keypad_+", "zoom_in"       },
+    { "ctrl+-",       "zoom_out"       },
+    { "ctrl+keypad_-", "zoom_out"      },
+    { "ctrl+0",       "zoom_reset"     },
     { NULL, NULL },
 };
 
@@ -23498,6 +23761,7 @@ static void app_event(App* a, const SDL_Event* e)
             break;
 
         case SDL_WINDOWEVENT:
+            if (e->window.event == SDL_WINDOWEVENT_FOCUS_LOST) autosave_now(a);
             if (e->window.event == SDL_WINDOWEVENT_LEAVE) {
                 a->pv_mx = a->pv_my = -1;    /* hide hover-only preview pills */
             }
@@ -24995,6 +25259,11 @@ static void app_event(App* a, const SDL_Event* e)
                 if (a->sidebar_scroll_y > m) a->sidebar_scroll_y = m;
                 break;
             }
+            /* Ctrl+wheel (Cmd+wheel on macOS) changes the text size. */
+            if ((SDL_GetModState() & KMOD_PRIMARY) && e->wheel.y != 0) {
+                if (e->wheel.y > 0) action_zoom_in(a); else action_zoom_out(a);
+                break;
+            }
             /* Mermaid diagram under the cursor: wheel scrolls the diagram —
              * horizontal intent (wheel.x / Shift) pans x, plain wheel pans y
              * when it can scroll vertically. A short diagram lets plain wheel
@@ -25874,6 +26143,14 @@ static void app_event(App* a, const SDL_Event* e)
             if (!aname) aname =
                 lua_host_cfg_table_string(a->lua, "keybindings", keystr);
             if (!aname) aname = default_action_for(keystr);
+            /* Ctrl+B with text selected in the editor makes it bold, as in
+             * every other editor; with nothing selected it still toggles
+             * the sidebar. */
+            if (aname && strcmp(keystr, "ctrl+b") == 0 &&
+                strcmp(aname, "toggle_sidebar") == 0 &&
+                a->edit_mode && !a->viewing_image &&
+                buffer_has_selection(&a->buf))
+                aname = "bold";
             if (aname) {
                 ActionFn fn = find_action(aname);
 #if defined(__APPLE__)
@@ -25934,7 +26211,19 @@ static void app_event(App* a, const SDL_Event* e)
                     case SDLK_KP_ENTER:
                         if (!smart_enter(a)) buffer_insert(&a->buf, "\n", 1);
                         break;
-                    case SDLK_TAB:       buffer_insert(&a->buf, "    ", 4); break;
+                    case SDLK_TAB:
+                        /* Shift+Tab outdents; Tab indents a multi-line
+                         * selection or a list item (nesting it), and
+                         * otherwise types four spaces. */
+                        if (a->viewing_image) break;
+                        if (sel)
+                            lineops_outdent(&a->buf);
+                        else if (lineops_selection_multiline(&a->buf) ||
+                                 lineops_is_list_line(&a->buf, a->buf.cursor))
+                            lineops_indent(&a->buf, "    ");
+                        else
+                            buffer_insert(&a->buf, "    ", 4);
+                        break;
                     case SDLK_PAGEDOWN:  a->scroll_y += page_step; clamp_scroll(a); break;
                     case SDLK_PAGEUP:    a->scroll_y -= page_step; clamp_scroll(a); break;
                 }
@@ -26000,6 +26289,7 @@ int main(int argc, char** argv)
         drop_flush(&app);     /* prompt + copy any OS file-drop, once per drop */
         fs_watch_poll(&app);  /* did anyone else rewrite the open file? */
         vault_watch_poll(&app); /* files added/removed/renamed outside Descry */
+        autosave_poll(&app);    /* save a second after typing stops (opt-in) */
 #if defined(__APPLE__)
         native_menu_flush(&app);   /* run anything picked from the menu bar */
 #endif

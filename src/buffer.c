@@ -213,6 +213,7 @@ static void push_op(Buffer* b, OpKind kind, size_t pos,
     op->n    = n;
     op->text = malloc(n);
     memcpy(op->text, s, n);
+    op->group = b->group_cur;
     b->op_head = b->op_count;
 }
 
@@ -222,6 +223,19 @@ static void update_dirty(Buffer* b)
 }
 
 void buffer_undo_break(Buffer* b) { b->coalesce = OP_NONE; }
+
+void buffer_group_begin(Buffer* b)
+{
+    if (++b->group_next == 0) b->group_next = 1;
+    b->group_cur = b->group_next;
+    b->coalesce  = OP_NONE;
+}
+
+void buffer_group_end(Buffer* b)
+{
+    b->group_cur = 0;
+    b->coalesce  = OP_NONE;
+}
 
 /* ---------- init / free / load / save --------------------------------- */
 void buffer_init(Buffer* b)
@@ -329,7 +343,8 @@ void buffer_insert(Buffer* b, const char* s, size_t n)
     /* Coalesce only if previous op was a contiguous insert. */
     if (b->coalesce == OP_INSERT && b->op_count > 0) {
         BufferOp* last = &b->ops[b->op_count - 1];
-        if (last->kind == OP_INSERT && last->pos + last->n == b->cursor) {
+        if (last->kind == OP_INSERT && last->pos + last->n == b->cursor &&
+            last->group == b->group_cur) {
             last->text = realloc(last->text, last->n + n);
             memcpy(last->text + last->n, s, n);
             last->n += n;
@@ -409,16 +424,20 @@ void buffer_delete_forward(Buffer* b)
 void buffer_undo(Buffer* b)
 {
     if (b->op_head == 0) return;
-    b->op_head--;
-    BufferOp* op = &b->ops[b->op_head];
-    if (op->kind == OP_INSERT) {
-        apply_delete(b, op->pos, op->n);
-        b->cursor = op->pos;
-    } else {
-        apply_insert(b, op->pos, op->text, op->n);
-        if (op->kind == OP_DELETE_BACK) b->cursor = op->pos + op->n;
-        else                            b->cursor = op->pos;
-    }
+    unsigned g;
+    do {
+        b->op_head--;
+        BufferOp* op = &b->ops[b->op_head];
+        g = op->group;
+        if (op->kind == OP_INSERT) {
+            apply_delete(b, op->pos, op->n);
+            b->cursor = op->pos;
+        } else {
+            apply_insert(b, op->pos, op->text, op->n);
+            if (op->kind == OP_DELETE_BACK) b->cursor = op->pos + op->n;
+            else                            b->cursor = op->pos;
+        }
+    } while (g != 0 && b->op_head > 0 && b->ops[b->op_head - 1].group == g);
     b->sel_anchor = -1;
     b->coalesce   = OP_NONE;
     update_dirty(b);
@@ -427,15 +446,19 @@ void buffer_undo(Buffer* b)
 void buffer_redo(Buffer* b)
 {
     if (b->op_head >= b->op_count) return;
-    BufferOp* op = &b->ops[b->op_head];
-    if (op->kind == OP_INSERT) {
-        apply_insert(b, op->pos, op->text, op->n);
-        b->cursor = op->pos + op->n;
-    } else {
-        apply_delete(b, op->pos, op->n);
-        b->cursor = op->pos;
-    }
-    b->op_head++;
+    unsigned g;
+    do {
+        BufferOp* op = &b->ops[b->op_head];
+        g = op->group;
+        if (op->kind == OP_INSERT) {
+            apply_insert(b, op->pos, op->text, op->n);
+            b->cursor = op->pos + op->n;
+        } else {
+            apply_delete(b, op->pos, op->n);
+            b->cursor = op->pos;
+        }
+        b->op_head++;
+    } while (g != 0 && b->op_head < b->op_count && b->ops[b->op_head].group == g);
     b->sel_anchor = -1;
     b->coalesce   = OP_NONE;
     update_dirty(b);

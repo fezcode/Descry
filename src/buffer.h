@@ -20,6 +20,9 @@ typedef struct {
     size_t pos;
     char*  text;       /* malloc'd; n bytes, no NUL */
     size_t n;
+    /* Undo group, 0 for none: consecutive ops with the same nonzero group
+     * undo and redo as one step (a moved line is a delete plus an insert). */
+    unsigned group;
 } BufferOp;
 
 typedef struct {
@@ -61,6 +64,8 @@ typedef struct {
     size_t    op_head;        /* number of ops currently applied to data    */
     size_t    saved_head;     /* op_head at last save; dirty = (head!=saved) */
     OpKind    coalesce;       /* OP_NONE breaks coalescing                  */
+    unsigned  group_cur;      /* group stamped on new ops, 0 = none          */
+    unsigned  group_next;     /* last group id handed out                    */
 } Buffer;
 
 void buffer_init(Buffer* b);
@@ -80,6 +85,10 @@ void buffer_redo(Buffer* b);
 /* Call between logical user actions (cursor motion, mode switch, paste) so
  * the next edit starts a fresh undo group. */
 void buffer_undo_break(Buffer* b);
+
+/* Every edit between begin and end undoes (and redoes) as one step. */
+void buffer_group_begin(Buffer* b);
+void buffer_group_end  (Buffer* b);
 
 bool buffer_has_selection (const Buffer* b);
 void buffer_get_selection (const Buffer* b, size_t* lo, size_t* hi);
