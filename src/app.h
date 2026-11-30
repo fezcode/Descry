@@ -412,6 +412,7 @@ typedef struct {
      * past the viewport and a horizontal scrollbar appears. Toggleable
      * via View > Toggle Word Wrap. */
     bool     cfg_edit_wrap;
+    bool     cfg_table_wrap;   /* preview: wrap cells of wide tables */
     /* macOS only: mirror the menus into the system menu bar and drop the
      * in-app File/Edit/View/Help strip, which is redundant there. The field
      * exists on every platform so the settings plumbing stays uniform; only

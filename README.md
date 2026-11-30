@@ -434,6 +434,8 @@ Shift+wheel pans, or use the horizontal scrollbar that appears at the
 bottom of the editor. In preview, a table wider than the pane gets its
 own horizontal scrollbar beneath it — drag the thumb, or hover the
 table and use Shift+wheel or a horizontal swipe.
+View → Wrap Wide Tables (or `table_wrap = true` in settings.lua) wraps
+the cells of a wide table instead, so it fits the pane.
 
 ---
 

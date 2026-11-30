@@ -6582,6 +6582,9 @@ static int app_init(App* a, const char* note_path_arg)
         a->cfg_line_endings = 0;
     /* Default to wrap=true; matches Obsidian/VS Code default for prose. */
     a->cfg_edit_wrap = lua_host_cfg_number(a->lua, "edit_wrap", 1) != 0;
+    /* Off by default: a too-wide table scrolls sideways; on, its cells
+     * wrap so the table fits the pane. */
+    a->cfg_table_wrap = lua_host_cfg_number(a->lua, "table_wrap", 0) != 0;
     /* Defaults on: a Mac app that draws its own menu strip next to the real
      * menu bar looks wrong. The setting is there for anyone who prefers the
      * in-app one. */
@@ -7994,14 +7997,99 @@ static void preview_copy_button(App* a, SDL_Rect block, size_t i0, size_t i1)
         (struct PreviewCopyBtn){ .rect = pill, .line0 = i0, .line1 = i1 };
 }
 
+#define MD_PREV_TABLE_COLS 12
+#define MD_CELL_MAX_LINES  64
+
+/* Break one table cell's text into visual lines no wider than maxw pixels:
+ * at spaces, or inside a word that alone is wider than the column (a long
+ * URL), at a UTF-8 character boundary. Fills seg[k] = {start, end} byte
+ * offsets into p and returns the line count, at least 1 (an empty cell is
+ * one empty line). */
+static int table_cell_wrap(App* a, LineKind kind, const char* p,
+                           const unsigned char* st, size_t n, int maxw,
+                           size_t seg[][2], int cap)
+{
+    int count = 0;
+    size_t i = 0;
+    while (i < n && count < cap) {
+        while (i < n && p[i] == ' ') i++;
+        if (i >= n) break;
+        size_t ls = i, le = i, k = i;
+        for (;;) {
+            size_t we = k;
+            while (we < n && p[we] != ' ') we++;
+            if (maxw <= 0 ||
+                styled_run(a, kind, p + ls, st + ls, we - ls, 0, 0, false) <= maxw) {
+                le = we;
+                k  = we;
+                while (k < n && p[k] == ' ') k++;
+                if (k >= n) break;
+                continue;
+            }
+            if (le == ls) {
+                /* The first word alone overflows: take as many characters
+                 * as fit, always at least one. */
+                size_t e = ls;
+                for (;;) {
+                    size_t nx = e + 1;
+                    while (nx < we && ((unsigned char)p[nx] & 0xC0) == 0x80) nx++;
+                    if (e > ls && styled_run(a, kind, p + ls, st + ls,
+                                             nx - ls, 0, 0, false) > maxw) break;
+                    e = nx;
+                    if (e >= we) break;
+                }
+                le = e;
+            }
+            break;
+        }
+        seg[count][0] = ls;
+        seg[count][1] = le;
+        count++;
+        i = le;
+    }
+    if (count == 0) { seg[0][0] = seg[0][1] = 0; return 1; }
+    if (i < n) seg[count - 1][1] = n;        /* out of lines: keep the rest */
+    return count;
+}
+
+/* Column widths for a wrapped table: columns that fit in an even share keep
+ * their natural width, the rest split what is left evenly (water filling),
+ * never below a few characters. Widths exclude the cell padding. If even the
+ * floors don't fit, the table still overflows and scrolls. */
+static void table_fit_columns(int* col_w, int col_count, int content_avail,
+                              int floor_w)
+{
+    bool fixed[MD_PREV_TABLE_COLS] = {0};
+    int remaining = content_avail, open = col_count;
+    bool changed = true;
+    while (changed && open > 0) {
+        changed = false;
+        int share = remaining / open;
+        for (int c = 0; c < col_count; ++c) {
+            if (!fixed[c] && col_w[c] <= share) {
+                fixed[c] = true;
+                remaining -= col_w[c];
+                open--;
+                changed = true;
+            }
+        }
+    }
+    if (open <= 0) return;
+    int share = remaining / open;
+    for (int c = 0; c < col_count; ++c) {
+        if (fixed[c]) continue;
+        int fl = col_w[c] < floor_w ? col_w[c] : floor_w;
+        col_w[c] = share > fl ? share : fl;
+    }
+}
+
 /* Render a contiguous run of LINE_TABLE_HEAD/ROW lines as a grid. Two
  * passes: first collect column count + max pixel-width per column, then
  * lay out cells with padding + a header divider underline. A table wider
- * than the preview pane gets a per-table horizontal scroll offset (persisted
- * in MdLine.h_scroll on its first line) and a thin scrollbar beneath it;
- * tables that fit are unaffected. */
-#define MD_PREV_TABLE_COLS 12
-
+ * than the preview pane either wraps its cells to fit (table_wrap) or gets
+ * a per-table horizontal scroll offset (persisted in MdLine.h_scroll on its
+ * first line) and a thin scrollbar beneath it; tables that fit are
+ * unaffected. */
 static void render_table_run(App* a, size_t i0, size_t i1,
                              int* y_inout, bool draw)
 {
@@ -8038,11 +8126,23 @@ static void render_table_run(App* a, size_t i0, size_t i1,
     int total_w = 0;
     for (int c = 0; c < col_count; ++c) total_w += col_w[c] + 2 * pad;
 
-    /* Does the table overflow the visible preview width? Only then does it get
-     * its own horizontal scroll + a thin scrollbar beneath it; tables that fit
-     * render exactly as before (ox == xL, no clip, no bar). */
     int  avail = doc_x_right(a) - MARGIN_X - xL;
     if (avail < 0) avail = 0;
+
+    /* Wrap mode: narrow the widest columns until the table fits, and let
+     * their cells take several lines. */
+    bool wrap = false;
+    if (a->cfg_table_wrap && avail > 0 && total_w > avail && col_count > 0) {
+        table_fit_columns(col_w, col_count, avail - 2 * pad * col_count,
+                          font_measure(f, "mmmmmm", 6));
+        wrap = true;
+        total_w = 0;
+        for (int c = 0; c < col_count; ++c) total_w += col_w[c] + 2 * pad;
+    }
+
+    /* Does the table (still) overflow the visible preview width? Only then
+     * does it get its own horizontal scroll + a thin scrollbar beneath it;
+     * tables that fit render exactly as before (ox == xL, no clip, no bar). */
     bool overflow = (avail > 0) && (total_w > avail);
 
     int scroll_x = 0, max_scroll = 0;
@@ -8055,9 +8155,41 @@ static void render_table_run(App* a, size_t i0, size_t i1,
     }
     int ox = xL - scroll_x;          /* content origin (== xL when it fits) */
 
+    /* Row heights: one line each, or as many as a row's tallest wrapped
+     * cell needs. */
+    size_t nrows = i1 - i0;
+    int    one_h[1];
+    int*   rh = (wrap && nrows > 1) ? malloc(nrows * sizeof *rh) : one_h;
+    if (!rh) { rh = one_h; wrap = false; }
+    static size_t segs[MD_CELL_MAX_LINES][2];
+    int rows_h = 0;
+    if (wrap) {
+        for (size_t i = i0; i < i1; ++i) {
+            const MdLine* l = &a->doc.lines[i];
+            const char* data = a->doc.data + l->start;
+            const unsigned char* st = a->doc.style + l->start;
+            int lines = 1;
+            size_t cs = 0;
+            int col = 0;
+            for (size_t j = 0; j <= l->len && col < col_count; ++j) {
+                if (j == l->len || data[j] == '\t') {
+                    int nl = table_cell_wrap(a, l->kind, data + cs, st + cs,
+                                             j - cs, col_w[col], segs,
+                                             MD_CELL_MAX_LINES);
+                    if (nl > lines) lines = nl;
+                    col++;
+                    cs = j + 1;
+                }
+            }
+            rh[i - i0] = lines * lh + 2 * row_pad;
+            rows_h += rh[i - i0];
+        }
+    } else {
+        rows_h = (int)nrows * row_h;
+    }
+
     int y_top  = *y_inout;
     int y      = y_top;
-    int rows_h = (int)(i1 - i0) * row_h;
 
     /* Clip the scrolled cells to the visible band so overflow doesn't spill
      * into the margins. Save/restore any outer clip (e.g. the editor pane in
@@ -8078,13 +8210,14 @@ static void render_table_run(App* a, size_t i0, size_t i1,
         const char* data = a->doc.data + l->start;
         const unsigned char* st = a->doc.style + l->start;
         size_t len = l->len;
+        int this_h = wrap ? rh[i - i0] : row_h;
 
         if (draw) {
             /* Subtle alt-row tint for body rows after the header. */
             if (!is_head && ((i - i0) % 2 == 1)) {
                 SDL_SetRenderDrawColor(a->renderer,
                     a->fg_muted.r, a->fg_muted.g, a->fg_muted.b, 12);
-                SDL_Rect bg = { ox, y, total_w, row_h };
+                SDL_Rect bg = { ox, y, total_w, this_h };
                 SDL_RenderFillRect(a->renderer, &bg);
             }
         }
@@ -8095,45 +8228,70 @@ static void render_table_run(App* a, size_t i0, size_t i1,
         for (size_t j = 0; j <= len && col < col_count; ++j) {
             if (j == len || data[j] == '\t') {
                 if (draw) {
-                    /* Styled so links, bold, italics and code inside a cell
-                     * render (and links register click hits) like body text. */
-                    size_t h0 = a->hit_count;
-                    styled_run(a, l->kind, data + cs, st + cs, j - cs,
-                               cx + pad, y + row_pad + font_ascent(cf), true);
-                    /* Register the cell for mouse selection; skip one that
-                     * is scrolled wholly out of view. */
-                    int cell_r = cx + col_w[col] + 2 * pad;
-                    if (!overflow || (cell_r > xL && cx < xL + avail)) {
-                        if (a->preview_row_count >= a->preview_row_cap) {
-                            a->preview_row_cap = a->preview_row_cap
-                                ? a->preview_row_cap * 2 : 64;
-                            a->preview_rows = realloc(a->preview_rows,
-                                a->preview_row_cap * sizeof(*a->preview_rows));
-                        }
-                        a->preview_rows[a->preview_row_count++] =
-                            (struct PreviewRow){
-                            .y = y, .lh = row_h, .x_start = cx + pad,
-                            .font = cf, .kind = l->kind, .cell = true,
-                            .clip_l = overflow ? xL : 0,
-                            .clip_r = overflow ? xL + avail : 0,
-                            .byte_start = l->start + cs,
-                            .byte_end   = l->start + j,
-                        };
+                    /* One visual line per wrapped segment, or the whole
+                     * cell on one line. */
+                    int nseg = 1;
+                    if (wrap) {
+                        nseg = table_cell_wrap(a, l->kind, data + cs, st + cs,
+                                               j - cs, col_w[col], segs,
+                                               MD_CELL_MAX_LINES);
+                    } else {
+                        segs[0][0] = 0;
+                        segs[0][1] = j - cs;
                     }
-                    /* A scrolled table clips its cells; clip their link hits
-                     * to the same band so a link scrolled out of view can't
-                     * be clicked in the margin. */
-                    if (overflow) {
-                        SDL_Rect band = { xL, y_top, avail, rows_h };
-                        size_t k = h0;
-                        for (size_t h = h0; h < a->hit_count; ++h) {
-                            SDL_Rect r;
-                            if (SDL_IntersectRect(&a->hits[h].rect, &band, &r)) {
-                                a->hits[k] = a->hits[h];
-                                a->hits[k++].rect = r;
+                    int cell_r = cx + col_w[col] + 2 * pad;
+                    bool visible = !overflow || (cell_r > xL && cx < xL + avail);
+                    for (int s = 0; s < nseg; ++s) {
+                        size_t b0 = cs + segs[s][0], b1 = cs + segs[s][1];
+                        int ly = y + s * lh;
+                        /* Styled so links, bold, italics and code inside a
+                         * cell render (and links register click hits) like
+                         * body text. */
+                        size_t h0 = a->hit_count;
+                        styled_run(a, l->kind, data + b0, st + b0, b1 - b0,
+                                   cx + pad, ly + row_pad + font_ascent(cf), true);
+                        /* Register the line for mouse selection; skip a cell
+                         * scrolled wholly out of view. */
+                        if (visible) {
+                            if (a->preview_row_count >= a->preview_row_cap) {
+                                a->preview_row_cap = a->preview_row_cap
+                                    ? a->preview_row_cap * 2 : 64;
+                                a->preview_rows = realloc(a->preview_rows,
+                                    a->preview_row_cap * sizeof(*a->preview_rows));
                             }
+                            a->preview_rows[a->preview_row_count++] =
+                                (struct PreviewRow){
+                                /* The lines of a cell tile its row: the
+                                 * first takes the top padding, the last
+                                 * everything below it. */
+                                .y  = s == 0 ? y : ly + row_pad,
+                                .lh = nseg == 1 ? this_h
+                                    : s == 0 ? lh + row_pad
+                                    : s == nseg - 1 ? y + this_h - (ly + row_pad)
+                                    : lh,
+                                .x_start = cx + pad,
+                                .font = cf, .kind = l->kind, .cell = true,
+                                .clip_l = overflow ? xL : 0,
+                                .clip_r = overflow ? xL + avail : 0,
+                                .byte_start = l->start + b0,
+                                .byte_end   = l->start + b1,
+                            };
                         }
-                        a->hit_count = k;
+                        /* A scrolled table clips its cells; clip their link
+                         * hits to the same band so a link scrolled out of
+                         * view can't be clicked in the margin. */
+                        if (overflow) {
+                            SDL_Rect band = { xL, y_top, avail, rows_h };
+                            size_t k = h0;
+                            for (size_t h = h0; h < a->hit_count; ++h) {
+                                SDL_Rect r;
+                                if (SDL_IntersectRect(&a->hits[h].rect, &band, &r)) {
+                                    a->hits[k] = a->hits[h];
+                                    a->hits[k++].rect = r;
+                                }
+                            }
+                            a->hit_count = k;
+                        }
                     }
                     /* Vertical separator on the right edge of every cell
                      * except the last. */
@@ -8142,7 +8300,7 @@ static void render_table_run(App* a, size_t i0, size_t i1,
                             a->fg_muted.r, a->fg_muted.g, a->fg_muted.b, 40);
                         SDL_RenderDrawLine(a->renderer,
                             cx + col_w[col] + 2 * pad - 1, y,
-                            cx + col_w[col] + 2 * pad - 1, y + row_h);
+                            cx + col_w[col] + 2 * pad - 1, y + this_h);
                     }
                 }
                 cx += col_w[col] + 2 * pad;
@@ -8157,14 +8315,15 @@ static void render_table_run(App* a, size_t i0, size_t i1,
                 a->fg_muted.r, a->fg_muted.g, a->fg_muted.b,
                 is_head ? 140 : 30);
             SDL_RenderDrawLine(a->renderer,
-                ox, y + row_h - 1, ox + total_w, y + row_h - 1);
+                ox, y + this_h - 1, ox + total_w, y + this_h - 1);
             /* Outer top border on the very first row. */
             if (i == i0) {
                 SDL_RenderDrawLine(a->renderer, ox, y, ox + total_w, y);
             }
         }
-        y += row_h;
+        y += this_h;
     }
+    if (rh != one_h) free(rh);
 
     if (draw) {
         int bx0 = overflow ? xL : ox;
@@ -12289,6 +12448,7 @@ static void action_backlinks     (App* a);
 static void action_tags          (App* a);
 static void action_graph         (App* a);
 static void action_toggle_spellcheck(App* a);
+static void action_toggle_table_wrap(App* a);
 static void action_keybindings   (App* a);
 static void action_colors        (App* a);
 static void action_reload_file   (App* a);
@@ -12328,6 +12488,7 @@ static const MenuItem MENU_VIEW[] = {
     { "Toggle Edit/Preview", "Ctrl+E", action_toggle_edit },
     { "Toggle Sidebar",      "Ctrl+B", action_toggle_sidebar },
     { "Toggle Word Wrap",    "Alt+Z",  action_toggle_wrap },
+    { "Wrap Wide Tables",    NULL,     action_toggle_table_wrap },
     { "Toggle Live Preview", "Ctrl+\\",action_toggle_split },
     { "Outline Panel",       NULL,     action_outline_pin },
     { "Outline\xe2\x80\xa6",  NULL,     action_outline },
@@ -12981,6 +13142,7 @@ static int hoswl_row_check(const App* a, int m, int r)
     if (fn == action_toggle_edit)       return a->edit_mode      ? 1 : 0;
     if (fn == action_toggle_sidebar)    return a->sidebar_open   ? 1 : 0;
     if (fn == action_toggle_wrap)       return a->cfg_edit_wrap  ? 1 : 0;
+    if (fn == action_toggle_table_wrap) return a->cfg_table_wrap ? 1 : 0;
     if (fn == action_toggle_split)      return a->split_preview  ? 1 : 0;
     if (fn == action_outline_pin)       return a->outline_pinned ? 1 : 0;
     if (fn == action_toggle_spellcheck) return a->spellcheck_on  ? 1 : 0;
@@ -14968,6 +15130,8 @@ static int settings_persist(App* a)
             a->cfg_line_endings);
     fprintf(f, "    edit_wrap      = %s,\n",
             a->cfg_edit_wrap ? "true" : "false");
+    fprintf(f, "    table_wrap     = %s,  -- wrap wide tables in preview\n",
+            a->cfg_table_wrap ? "true" : "false");
 #if defined(__APPLE__)
     fprintf(f, "    native_menubar = %s,\n",
             a->cfg_native_menubar ? "true" : "false");
@@ -22225,6 +22389,13 @@ static void action_toggle_wrap   (App* a) {
     settings_persist(a);
     app_notify(a, a->cfg_edit_wrap ? "word wrap on" : "word wrap off");
 }
+static void action_toggle_table_wrap(App* a) {
+    a->cfg_table_wrap = !a->cfg_table_wrap;
+    settings_persist(a);
+    app_notify(a, a->cfg_table_wrap
+        ? "wide tables wrap to fit"
+        : "wide tables scroll sideways");
+}
 static void action_toggle_split  (App* a) {
     if (a->viewing_image) { app_notify(a, "image files are view-only"); return; }
     a->split_preview = !a->split_preview;
@@ -23100,6 +23271,7 @@ static const ActionEntry ACTIONS[] = {
     { "toggle_edit",     "View",       action_toggle_edit     },
     { "toggle_sidebar",  "View",       action_toggle_sidebar  },
     { "toggle_wrap",     "View",       action_toggle_wrap     },
+    { "toggle_table_wrap","View",      action_toggle_table_wrap },
     { "toggle_split",    "View",       action_toggle_split    },
     { "toggle_spellcheck","View",      action_toggle_spellcheck },
     { "add_to_dictionary","Edit",      action_add_word_to_dict },

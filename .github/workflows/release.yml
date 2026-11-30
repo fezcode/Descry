@@ -66,6 +66,10 @@ jobs:
           if grep -aq 'libSDL3' "$app"/Contents/Frameworks/libSDL2*.dylib; then
             grep -q 'Contents/Frameworks/libSDL3' smoke.log || { echo "::error::bundled SDL3 was not loaded"; fail=1; }
           fi
+          ls "$app/Contents/Resources/plugins/format.lua" >/dev/null || { echo "::error::bundled plugins are missing"; fail=1; }
+          if [ "$alive" -eq 1 ] && ! grep -q 'loaded [1-9][0-9]* plugin' smoke.log; then
+            echo "::error::the app did not load its bundled plugins"; fail=1
+          fi
           if [ "$alive" -ne 1 ]; then
             if grep -q 'SDL_CreateRenderer\|SDL_CreateWindow' smoke.log; then
               echo "::warning::libraries loaded, but the runner could not open a window"

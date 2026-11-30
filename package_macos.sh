@@ -78,6 +78,11 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Framewor
 cp build/descry "$app/Contents/MacOS/descry"
 chmod +x "$app/Contents/MacOS/descry"
 
+# Bundled Lua plugins. SDL_GetBasePath() is Contents/Resources/ inside a
+# bundle, the app pins its cwd there and loads plugins/ relative to it.
+mkdir -p "$app/Contents/Resources/plugins"
+cp data/plugins/*.lua "$app/Contents/Resources/plugins/"
+
 # --- Info.plist ----------------------------------------------------------
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
