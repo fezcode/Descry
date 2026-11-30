@@ -30,7 +30,9 @@ preview rendering, plugin host — without the Electron tax.
   source-left / preview-right.
 - **Vault sidebar** with collapsible folders, drag-and-drop reorder,
   right-click context menu, recents tracking, and **image files** that
-  open straight into the preview pane.
+  open straight into the preview pane. Every file in the vault is listed;
+  ones Descry can't open (`.json`, `.diff`, ...) are dimmed and can still
+  be moved, renamed, deleted or revealed.
 - **Wiki links** `[[note name]]` resolve case-insensitively across the
   vault; backlinks panel shows every note that points at the current
   one. Typing `[[` opens an auto-complete list of every note, each row

@@ -187,6 +187,9 @@ if(DESCRY_TESTS)
                  src/icon_raster.c)
   add_executable(test_scriptorium tests/test_scriptorium.c
                  src/scriptorium_core.c)
+  # vault.c also carries the native file dialogs, hence SDL.
+  add_executable(test_vault tests/test_vault.c src/vault.c src/pathsafe.c)
+  target_link_libraries(test_vault PRIVATE PkgConfig::SDL2)
   target_link_libraries(test_icons PRIVATE m)
   target_link_libraries(test_svg_extra PRIVATE
                         PkgConfig::FREETYPE PkgConfig::HARFBUZZ m)
@@ -195,7 +198,7 @@ if(DESCRY_TESTS)
   target_link_libraries(test_lua_sandbox PRIVATE lua_static m)
   foreach(t test_tabs test_hoswl test_icons test_reveal test_markdown test_graph
             test_mermaid test_inputfield test_lua_sandbox test_svg_extra
-            test_scriptorium)
+            test_scriptorium test_vault)
     target_include_directories(${t} PRIVATE src vendor/nanosvg)
     # The tests are written with assert(); Release adds -DNDEBUG, which would
     # compile every check out and leave a test that passes by doing nothing.
@@ -215,4 +218,5 @@ if(DESCRY_TESTS)
   add_test(NAME lua_sandbox COMMAND test_lua_sandbox)
   add_test(NAME svg_extra COMMAND test_svg_extra)
   add_test(NAME scriptorium COMMAND test_scriptorium)
+  add_test(NAME vault COMMAND test_vault)
 endif()

@@ -2415,8 +2415,29 @@ static void switch_to_tab(App* a, int i)
  * load `path` into a new tab. This is what every "user opened a file" path
  * calls (it keeps the old load_note name so all call sites route through it).
  * Returns 0 on success, -1 on load failure (the new tab is rolled back). */
+static void app_notify(App* a, const char* msg);   /* with the context menus */
+
+/* What Descry opens: notes and images (the same rule the sidebar uses to
+ * grey out everything else), plus its own settings.lua. */
+static bool path_openable(const char* path)
+{
+    if (!path) return false;
+    return vault_path_openable(path) || strcmp(path, g_settings_path) == 0;
+}
+
 static int load_note(App* a, const char* path)
 {
+    if (!path_openable(path)) {
+        const char* base = vault_basename(path);
+        const char* dot  = strrchr(base, '.');
+        char msg[300];
+        if (dot && dot != base && dot[1])
+            snprintf(msg, sizeof msg, "Descry can't open %.60s files", dot);
+        else
+            snprintf(msg, sizeof msg, "Descry can't open \"%.200s\"", base);
+        app_notify(a, msg);
+        return -1;
+    }
     int existing = tablist_find(&a->tabs, path);
     if (existing >= 0) { switch_to_tab(a, existing); return 0; }
 
@@ -2433,6 +2454,50 @@ static int load_note(App* a, const char* path)
     }
     nav_push_location(a);
     return 0;
+}
+
+/* True if `p` is `base` itself or lies somewhere under the folder `base`. */
+static bool path_is_or_under(const char* p, const char* base)
+{
+    size_t bl = strlen(base);
+    return p && strncmp(p, base, bl) == 0 && (p[bl] == 0 || p[bl] == '/');
+}
+
+/* `old` (a file, or a folder and everything in it) now lives at `nw`. Point
+ * every open tab at the new place: the live note_path and every slot,
+ * including the active one, whose stored path tablist_find still matches. */
+static void tabs_retarget(App* a, const char* old, const char* nw)
+{
+    size_t ol = strlen(old);
+    for (int i = -1; i < a->tabs.count; ++i) {
+        char** pp = i < 0 ? &a->note_path : &a->tabs.items[i].path;
+        if (!path_is_or_under(*pp, old)) continue;
+        size_t need = strlen(nw) + strlen(*pp + ol) + 1;
+        char* np = malloc(need);
+        if (!np) continue;
+        snprintf(np, need, "%s%s", nw, *pp + ol);
+        free(*pp);
+        *pp = np;
+    }
+    update_window_title(a);
+}
+
+/* `gone` (a file or a folder) was deleted. Its open tabs keep their text but
+ * lose their file: they become unsaved, so nothing is lost and the next save
+ * asks where to put it instead of quietly recreating the old path. */
+static void tabs_orphan(App* a, const char* gone)
+{
+    for (int i = -1; i < a->tabs.count; ++i) {
+        char** pp = i < 0 ? &a->note_path : &a->tabs.items[i].path;
+        if (!path_is_or_under(*pp, gone)) continue;
+        free(*pp);
+        *pp = strdup("(unsaved)");
+        bool live = i < 0 || i == a->tabs.active;
+        if (live) { a->buf.dirty = true; a->note_mtime = a->note_size = 0; }
+        else      { a->tabs.items[i].buf.dirty = true;
+                    a->tabs.items[i].disk_mtime = a->tabs.items[i].disk_size = 0; }
+    }
+    update_window_title(a);
 }
 
 /* ---- Plugin bridge: descry.buffer.* / descry.vault.* / descry.open/save ---
@@ -2528,7 +2593,7 @@ static int br_vault_count(void* ud)
     App* a = ud;
     int n = 0;
     for (size_t i = 0; i < a->vault.count; ++i)
-        if (!a->vault.items[i].is_dir) n++;
+        if (!a->vault.items[i].is_dir && !a->vault.items[i].is_other) n++;
     return n;
 }
 
@@ -2537,7 +2602,7 @@ static const char* br_vault_path(void* ud, int idx)
     App* a = ud;
     int n = 0;
     for (size_t i = 0; i < a->vault.count; ++i) {
-        if (a->vault.items[i].is_dir) continue;
+        if (a->vault.items[i].is_dir || a->vault.items[i].is_other) continue;
         if (n == idx) return a->vault.items[i].path;
         n++;
     }
@@ -6658,8 +6723,12 @@ static int app_init(App* a, const char* note_path_arg)
             switch_to_tab(a, restore_active);
     }
     if (a->tabs.count == 0) {
-        if (a->vault.count > 0) load_note(a, a->vault.items[0].path);
-        else                    load_note(a, "data/sample.md");
+        /* items[0] is often a folder (or now a file Descry can't open). */
+        const char* first = NULL;
+        for (size_t i = 0; !first && i < a->vault.count; ++i)
+            if (!a->vault.items[i].is_dir && !a->vault.items[i].is_other)
+                first = a->vault.items[i].path;
+        load_note(a, first ? first : "data/sample.md");
     }
     if (a->tabs.count == 0) {
         const char* welcome =
@@ -8762,7 +8831,7 @@ static bool follow_wiki_target(App* a, const char* name)
 {
     if (!name || !*name) return false;
     for (size_t v = 0; v < a->vault.count; ++v) {
-        if (a->vault.items[v].is_dir) continue;
+        if (a->vault.items[v].is_dir || a->vault.items[v].is_other) continue;
         char base[256];
         snprintf(base, sizeof base, "%s", a->vault.items[v].name);
         size_t bl = strlen(base);
@@ -10862,7 +10931,7 @@ static void render_sidebar_knit(App* a)
     int item_y = sidebar_items_top(a) - a->sidebar_scroll_y;
 
     if (a->sidebar_visible_count == 0) {
-        const char* msg = (a->vault.count == 0) ? "(no .md files in vault)"
+        const char* msg = (a->vault.count == 0) ? "(vault is empty)"
                                                 : "(no items visible)";
         klabel(a, msg, KNIT_FONT_TIGHT, SIDEBAR_PAD_X, item_y + item_h / 2,
                YARN_OAT, sw - 2 * SIDEBAR_PAD_X);
@@ -10900,7 +10969,10 @@ static void render_sidebar_knit(App* a)
                     SIDEBAR_PAD_X + depth * SIDEBAR_INDENT_STEP - 2, cy);
         }
 
-        KnitYarn ink   = is_sel ? YARN_PEAT : (it->is_dir ? YARN_WHEAT : YARN_CREAM);
+        KnitYarn ink   = is_sel ? YARN_PEAT
+                       : it->is_dir   ? YARN_WHEAT
+                       : it->is_other ? YARN_OAT       /* can't open: dimmed */
+                       :                YARN_CREAM;
         KnitYarn quiet = is_sel ? YARN_BARK : YARN_OAT;
         int x_indent = SIDEBAR_PAD_X + depth * SIDEBAR_INDENT_STEP;
         int x_icon   = x_indent + 14;
@@ -10982,7 +11054,7 @@ static void render_sidebar_scriptorium(App* a)
     int item_y = items_top - a->sidebar_scroll_y;
 
     if (a->sidebar_visible_count == 0) {
-        const char* msg = (a->vault.count == 0) ? "(no .md files in vault)"
+        const char* msg = (a->vault.count == 0) ? "(vault is empty)"
                                                 : "(no items visible)";
         slabel(a, msg, SCR_FONT_SMALL, SIDEBAR_PAD_X + cell, item_y + item_h / 2,
                SCR_FADED, SCR_FADED, rw - 2 * SIDEBAR_PAD_X - cell);
@@ -11049,8 +11121,10 @@ static void render_sidebar_scriptorium(App* a)
         }
         int right = rw - SIDEBAR_PAD_X + 4;
         if (right - right_w - x_text > 0)
-            slabel(a, it->name, SCR_FONT_SMALL, x_text, cy, SCR_INK,
-                   it->is_dir ? SCR_CINNABAR : SCR_INK, right - right_w - x_text);
+            slabel(a, it->name, SCR_FONT_SMALL, x_text, cy,
+                   it->is_other ? SCR_FADED : SCR_INK,
+                   it->is_dir ? SCR_CINNABAR : it->is_other ? SCR_FADED : SCR_INK,
+                   right - right_w - x_text);
         if (cnt[0]) {
             int cw = slabel_w(a, cnt, SCR_FONT_SMALL);
             slabel(a, cnt, SCR_FONT_SMALL, right - cw, cy,
@@ -11150,7 +11224,7 @@ static void render_sidebar(App* a)
     /* Empty-state placeholder so a blank sidebar isn't mysterious. */
     if (a->sidebar_visible_count == 0) {
         const char* msg = (a->vault.count == 0)
-            ? "(no .md files in vault)"
+            ? "(vault is empty)"
             : "(no items visible)";
         font_draw_line(a->font_ide, msg, strlen(msg),
                        SIDEBAR_PAD_X,
@@ -11237,8 +11311,10 @@ static void render_sidebar(App* a)
                 : (is_sel ? ICON_FOLDER_OPEN_FILLED : ICON_FOLDER_OPEN);
             icon_draw(a->renderer, fid, x_icon, icon_y, SIDEBAR_ICON_SZ, icon_c);
         } else {
+            SDL_Color fc = icon_c;
+            if (it->is_other) fc.a = 110;
             icon_draw(a->renderer, is_sel ? ICON_FILE_FILLED : ICON_FILE,
-                      x_icon, icon_y, SIDEBAR_ICON_SZ, icon_c);
+                      x_icon, icon_y, SIDEBAR_ICON_SZ, fc);
         }
 
         /* Right-edge widget (folder count / dirty dot): measure it first so
@@ -11259,8 +11335,10 @@ static void render_sidebar(App* a)
         }
 
         int name_max = (a->sidebar_w - SIDEBAR_PAD_X - right_w) - x_text;
+        /* Files Descry can't open are listed, dimmed. */
         font_draw_elided(a->font_ide, it->name, strlen(it->name),
-                         x_text, baseline, name_max, a->fg);
+                         x_text, baseline, name_max,
+                         it->is_other ? a->fg_muted : a->fg);
 
         if (cnt_len) {
             int cw = font_measure(a->font_ide, cnt, cnt_len);
@@ -11760,6 +11838,16 @@ static int icmp_n(const char* a, const char* b, size_t n)
     return 0;
 }
 
+/* Does `hay` (hl bytes, not NUL-terminated) contain `pat`, ignoring ASCII
+ * case? */
+static bool strcasestr_n(const char* hay, size_t hl, const char* pat)
+{
+    size_t pl = strlen(pat);
+    for (size_t i = 0; pl && i + pl <= hl; ++i)
+        if (icmp_n(hay + i, pat, pl) == 0) return true;
+    return false;
+}
+
 /* Forward decl. */
 static char* slurp(const char* path, size_t* out_len);
 
@@ -11811,11 +11899,12 @@ static int rewrite_backlinks_in_file(const char* path,
     int rc = count;
     if (count > 0) {
         FILE* f = fopen(path, "wb");
-        if (f) {
-            fwrite(out, 1, out_len, f);
-            fclose(f);
-        } else {
+        if (!f) {
             rc = -1;
+        } else {
+            /* A short write (disk full, quota) must not pass as success. */
+            if (fwrite(out, 1, out_len, f) != out_len) rc = -1;
+            if (fclose(f) != 0) rc = -1;
         }
     }
     free(data);
@@ -11840,29 +11929,55 @@ static size_t basename_no_md(const char* path, char* out, size_t cap)
     return n;
 }
 
-/* Walk every .md in the vault, rewriting `[[old_basename]]` → `[[new_basename]]`.
- * Returns the number of FILES touched. Reloads the open buffer if it was
- * one of the touched files. */
+static void reload_active_note(App* a);   /* with the file watch */
+
+/* Walk every note in the vault, rewriting `[[old_basename]]` ->
+ * `[[new_basename]]`. Returns the number of FILES touched. A note that is
+ * open with unsaved edits is left alone (counted in *skipped): rewriting it
+ * on disk would either throw those edits away or be undone by the next save.
+ * Open notes that were rewritten are reloaded, parked tabs included. */
 static int update_backlinks_in_vault(App* a,
                                      const char* old_basename,
-                                     const char* new_basename)
+                                     const char* new_basename,
+                                     int* skipped)
 {
+    if (skipped) *skipped = 0;
     if (!a->vault.dir || !old_basename || !*old_basename ||
         !new_basename || strcmp(old_basename, new_basename) == 0) return 0;
     int files_touched = 0;
     for (size_t i = 0; i < a->vault.count; ++i) {
-        if (a->vault.items[i].is_dir)   continue;
-        if (a->vault.items[i].is_image) continue;
-        int n = rewrite_backlinks_in_file(a->vault.items[i].path,
-                                          old_basename, new_basename);
-        if (n > 0) {
-            files_touched++;
-            /* If this happens to be the currently open buffer, reload it
-             * from disk so the on-screen text matches what we just wrote. */
-            if (a->note_path &&
-                strcmp(a->note_path, a->vault.items[i].path) == 0)
-            {
-                load_note(a, a->vault.items[i].path);
+        const VaultItem* it = &a->vault.items[i];
+        if (it->is_dir || it->is_image || it->is_other) continue;
+        bool live  = a->note_path && strcmp(a->note_path, it->path) == 0;
+        int  slot  = live ? -1 : tablist_find(&a->tabs, it->path);
+        if (slot == a->tabs.active) slot = -1;    /* active lives in a->buf */
+        bool dirty = live ? a->buf.dirty
+                   : (slot >= 0 && a->tabs.items[slot].buf.dirty);
+        if (dirty) {
+            /* Only count it if it actually links to the old name. */
+            size_t fl = 0;
+            char*  d  = slurp(it->path, &fl);
+            if (d) {
+                char pat[300];
+                snprintf(pat, sizeof pat, "[[%s]]", old_basename);
+                if (strcasestr_n(d, fl, pat) && skipped) (*skipped)++;
+                free(d);
+            }
+            continue;
+        }
+        int n = rewrite_backlinks_in_file(it->path, old_basename, new_basename);
+        if (n <= 0) continue;
+        files_touched++;
+        if (live) {
+            reload_active_note(a);
+        } else if (slot >= 0) {
+            Tab*   t  = &a->tabs.items[slot];
+            size_t fl = 0;
+            char*  d  = slurp(it->path, &fl);
+            if (d) {
+                buffer_set_text(&t->buf, d, fl);
+                free(d);
+                file_stamp(it->path, &t->disk_mtime, &t->disk_size);
             }
         }
     }
@@ -12132,7 +12247,8 @@ static int ctx_action_applies(const App* app, CtxAction a)
             || a == CTX_RENAME || a == CTX_DELETE || a == CTX_REVEAL;
     }
     /* file */
-    return a == CTX_OPEN || a == CTX_RENAME || a == CTX_DELETE
+    if (a == CTX_OPEN) return !it->is_other;
+    return a == CTX_RENAME || a == CTX_DELETE
         || a == CTX_NEW_FILE || a == CTX_NEW_DIR || a == CTX_REVEAL;
 }
 
@@ -13228,6 +13344,75 @@ static int dirname_of(const char* path, char* out, size_t cap)
     return 0;
 }
 
+/* Rename or move `old` (a file, or a folder and everything in it) to `nw`,
+ * and bring along everything that refers to it: open tabs, the sidebar row,
+ * and for a note the [[backlinks]] across the vault. `verb` ("renamed" /
+ * "moved") goes in the status message. Returns 0 on success; on failure the
+ * reason has already been shown. */
+static int vault_move(App* a, const char* old, const char* nw, const char* verb)
+{
+    if (strcmp(old, nw) == 0) return 0;
+    char msg[400];
+    struct stat st;
+    if (stat(old, &st) != 0) {
+        snprintf(msg, sizeof msg, "%s no longer exists", vault_basename(old));
+        app_notify(a, msg);
+        return -1;
+    }
+    bool is_dir = S_ISDIR(st.st_mode);
+    /* rename() silently replaces an existing file on POSIX. A case-only
+     * rename on a case-insensitive disk sees its own file as the "existing"
+     * target, so that one is let through -- but only when it really is the
+     * same file, not a second one on a case-sensitive disk. */
+    struct stat dst;
+    bool same_file;
+#if defined(_WIN32)
+    same_file = strcasecmp(old, nw) == 0;          /* no inode numbers */
+#else
+    same_file = stat(nw, &dst) == 0 &&
+                dst.st_dev == st.st_dev && dst.st_ino == st.st_ino;
+#endif
+    if (stat(nw, &dst) == 0 && !same_file) {
+        snprintf(msg, sizeof msg, "\"%.200s\" already exists -- nothing was %s",
+                 vault_basename(nw), verb);
+        app_notify(a, msg);
+        return -1;
+    }
+    if (is_dir && path_is_or_under(nw, old)) {
+        app_notify(a, "a folder can't be moved into itself");
+        return -1;
+    }
+    if (rename(old, nw) != 0) {
+        snprintf(msg, sizeof msg, "could not move %.150s: %.100s",
+                 vault_basename(old), strerror(errno));
+        fprintf(stderr, "move failed: %s -> %s: %s\n", old, nw, strerror(errno));
+        app_notify(a, msg);
+        return -1;
+    }
+    tabs_retarget(a, old, nw);
+    note_stamp_sync(a);
+    app_vault_rescan(a);
+    sidebar_reveal_path(a, nw);
+
+    char old_base[256], new_base[256];
+    basename_no_md(old, old_base, sizeof old_base);
+    basename_no_md(nw,  new_base, sizeof new_base);
+    int touched = 0, skipped = 0;
+    if (!is_dir && vault_path_openable(nw) && !path_is_image(nw))
+        touched = update_backlinks_in_vault(a, old_base, new_base, &skipped);
+    int o = snprintf(msg, sizeof msg, "%s %.120s", verb, vault_basename(nw));
+    if (touched > 0 && o < (int)sizeof msg)
+        o += snprintf(msg + o, sizeof msg - o, " -- updated [[%.40s]] in %d file%s",
+                      old_base, touched, touched == 1 ? "" : "s");
+    if (skipped > 0 && o < (int)sizeof msg)
+        snprintf(msg + o, sizeof msg - o,
+                 " -- %d open file%s with unsaved edits still link%s to [[%.40s]]",
+                 skipped, skipped == 1 ? "" : "s", skipped == 1 ? "s" : "",
+                 old_base);
+    app_notify(a, msg);
+    return 0;
+}
+
 /* Dispatch the chosen menu action. */
 static void ctx_menu_invoke(App* a, CtxAction act)
 {
@@ -13259,38 +13444,11 @@ static void ctx_menu_invoke(App* a, CtxAction act)
             else if (a->tinput_dir[0]) path_join_safe(picked, sizeof picked,
                                                       a->tinput_dir, a->tinput_text);
             else snprintf(picked, sizeof picked, "%s", a->tinput_text);
-            if (strcmp(picked, it->path) != 0) {
-                char old_base[256], new_base[256];
-                basename_no_md(it->path, old_base, sizeof old_base);
-                basename_no_md(picked,   new_base, sizeof new_base);
-                int was_dir = it->is_dir;     /* `it` dies with the rescan */
-                if (rename(it->path, picked) == 0) {
-                    if (a->note_path && strcmp(a->note_path, it->path) == 0) {
-                        free(a->note_path);
-                        a->note_path = strdup(picked);
-                        update_window_title(a);
-                    }
-                    app_vault_rescan(a);
-                    sidebar_reveal_path(a, picked);
-                    if (!was_dir) {
-                        int touched = update_backlinks_in_vault(
-                            a, old_base, new_base);
-                        char msg[160];
-                        if (touched > 0) {
-                            snprintf(msg, sizeof msg,
-                                "renamed: updated [[%.40s]] -> [[%.40s]] in %d file(s)",
-                                old_base, new_base, touched);
-                        } else {
-                            snprintf(msg, sizeof msg,
-                                "renamed (no backlinks to update)");
-                        }
-                        app_notify(a, msg);
-                    }
-                } else {
-                    fprintf(stderr, "rename failed: %s -> %s\n",
-                            it->path, picked);
-                }
-            }
+            /* `it` points into vault.items, which the move rescans. */
+            char src[1024];
+            snprintf(src, sizeof src, "%s", it->path);
+            path_to_forward(picked);
+            vault_move(a, src, picked, "renamed");
             break;
         }
         case CTX_DELETE: {
@@ -13306,15 +13464,9 @@ static void ctx_menu_invoke(App* a, CtxAction act)
              * native MessageBox. */
             if (!confirm_action(a, "Delete", prompt, "Delete", "Cancel")) return;
             if (filesystem_delete(victim, victim_is_dir) == 0) {
-                /* If we deleted the open file, drop the buffer (mark unsaved). */
-                if (!victim_is_dir && a->note_path &&
-                    strcmp(a->note_path, victim) == 0)
-                {
-                    free(a->note_path);
-                    a->note_path = strdup("(unsaved)");
-                    a->buf.dirty = true;
-                    update_window_title(a);
-                }
+                /* Tabs open on the deleted file, or on anything inside the
+                 * deleted folder, keep their text as unsaved buffers. */
+                tabs_orphan(a, victim);
                 app_vault_rescan(a);
                 char msg[300];
                 snprintf(msg, sizeof msg, "deleted %.250s", vault_basename(victim));
@@ -13817,27 +13969,7 @@ static int dnd_finish_move(App* a)
     snprintf(new_path, sizeof new_path, "%s/%s", tdir,
              vault_basename(src->path));
     if (strcmp(old_path, new_path) == 0) return 0;     /* same dir, no-op */
-
-    if (rename(old_path, new_path) != 0) {
-        fprintf(stderr, "dnd move failed: %s -> %s\n", old_path, new_path);
-        return -1;
-    }
-    /* If we moved the open file, update its path. */
-    if (a->note_path && strcmp(a->note_path, old_path) == 0) {
-        free(a->note_path);
-        a->note_path = strdup(new_path);
-        update_window_title(a);
-    }
-    app_vault_rescan(a);
-    if (a->note_path)
-        a->vault.selected = vault_index_of(&a->vault, a->note_path);
-    char msg[256];
-    snprintf(msg, sizeof msg, "moved \"%s\" to %s",
-             vault_basename(new_path),
-             a->dnd_drop_target == -1 ? "(root)" :
-             vault_basename(tdir));
-    app_notify(a, msg);
-    return 0;
+    return vault_move(a, old_path, new_path, "moved");
 }
 
 /* Reset DnD state to idle. */
@@ -16966,7 +17098,7 @@ static int templates_collect(App* a)
     a->tpl_count = 0;
     for (size_t i = 0; i < a->vault.count; ++i) {
         VaultItem* it = &a->vault.items[i];
-        if (it->is_dir) continue;
+        if (it->is_dir || it->is_other) continue;
         if (!strstr(it->path, "/templates/") &&
             !strstr(it->path, "\\templates\\"))
             continue;
@@ -18189,7 +18321,8 @@ static void graph_build(App* a)
     for (int i = 0; i < vc; ++i) node_of_vault[i] = -1;
 
     for (int v = 0; v < vc; ++v) {
-        if (a->vault.items[v].is_dir || a->vault.items[v].is_image) continue;
+        if (a->vault.items[v].is_dir || a->vault.items[v].is_image ||
+            a->vault.items[v].is_other) continue;
         node_of_vault[v] = graph_add_node(&a->graph, v);
     }
 
@@ -19039,6 +19172,10 @@ static int buf_detect_line_endings(const Buffer* b)
  * inserts '\r' before any bare '\n' when emitting CRLF. */
 static int save_note_with_eol(App* a, const char* path)
 {
+    /* An image's buffer is a synthesized embed line; writing it out would
+     * replace the picture with text. Every save path lands here, including
+     * plugins' descry.save, which skips action_save's own check. */
+    if (a->viewing_image) return -1;
     int policy = a->cfg_line_endings;
     if (policy == 0) policy = buf_detect_line_endings(&a->buf);
 
@@ -19062,7 +19199,11 @@ static int save_note_with_eol(App* a, const char* path)
             fputc(d[i], f);
         }
     }
-    fclose(f);
+    /* A failed write (disk full, drive gone) must not mark the buffer clean:
+     * the user would close it believing the text was safe. */
+    bool bad = ferror(f) != 0;
+    if (fclose(f) != 0) bad = true;
+    if (bad) return -1;
     a->buf.saved_head = a->buf.op_head;
     a->buf.dirty = false;
     /* Match buffer_save: break coalescing so the next keystroke pushes
@@ -19083,6 +19224,8 @@ static void save_note(App* a)
         fprintf(stderr, "saved %s\n", a->note_path);
     } else {
         fprintf(stderr, "save failed: %s\n", a->note_path);
+        app_notify(a, a->viewing_image ? "image files are view-only"
+                                       : "save failed -- your text is still here, unsaved");
     }
 }
 
@@ -19384,7 +19527,7 @@ static void switcher_rebuild(App* a)
             if (vi >= 0) a->switcher_matches[a->switcher_count++] = vi;
         }
         for (size_t i = 0; i < a->vault.count; ++i) {
-            if (a->vault.items[i].is_dir) continue;
+            if (a->vault.items[i].is_dir || a->vault.items[i].is_other) continue;
             int already = 0;
             for (int k = 0; k < a->switcher_count; ++k)
                 if (a->switcher_matches[k] == (int)i) { already = 1; break; }
@@ -19393,7 +19536,7 @@ static void switcher_rebuild(App* a)
         }
     } else {
         for (size_t i = 0; i < a->vault.count; ++i) {
-            if (a->vault.items[i].is_dir) continue;
+            if (a->vault.items[i].is_dir || a->vault.items[i].is_other) continue;
             if (fuzzy_match(a->vault.items[i].name,
                             a->switcher_query, a->switcher_qlen))
                 a->switcher_matches[a->switcher_count++] = (int)i;
@@ -20716,7 +20859,7 @@ static void wc_rebuild(App* a)
                 a->wc_matches[a->wc_count++] = i;
     } else {
         for (size_t i = 0; i < a->vault.count; ++i) {
-            if (a->vault.items[i].is_dir) continue;
+            if (a->vault.items[i].is_dir || a->vault.items[i].is_other) continue;
             char disp[256];
             wc_display_name(a->vault.items[i].name, disp, sizeof disp);
             if (fuzzy_match(disp, q, qlen))
@@ -21504,6 +21647,9 @@ static void action_save          (App* a) {
     save_note(a);
 }
 static void action_save_as       (App* a) {
+    /* The buffer of an image is a synthesized embed, and the default name
+     * is the image's own: Enter would have written text over the picture. */
+    if (a->viewing_image) { app_notify(a, "image files are view-only"); return; }
     const char* def = a->note_path ? vault_basename(a->note_path) : "untitled.md";
     if (!def || !*def) def = "untitled.md";
     /* In-app modal: take a filename, resolve relative to vault dir.
@@ -21535,9 +21681,26 @@ static void action_save_as       (App* a) {
     } else {
         snprintf(picked, sizeof picked, "%s", a->tinput_text);
     }
+    path_to_forward(picked);
+    {
+        struct stat st;
+        bool same = a->note_path && strcmp(picked, a->note_path) == 0;
+        if (!same && stat(picked, &st) == 0) {
+            char q[400];
+            snprintf(q, sizeof q, "\"%.200s\" already exists.\nReplace it?",
+                     vault_basename(picked));
+            if (S_ISDIR(st.st_mode) ||
+                !confirm_action(a, "Save As", q, "Replace", "Cancel")) return;
+        }
+    }
     if (buffer_save(&a->buf, picked) == 0) {
         free(a->note_path);
         a->note_path = strdup(picked);
+        /* The active slot's stored path is what tablist_find matches. */
+        if (a->tabs.active >= 0 && a->tabs.active < a->tabs.count) {
+            free(a->tabs.items[a->tabs.active].path);
+            a->tabs.items[a->tabs.active].path = strdup(picked);
+        }
         note_stamp_sync(a);          /* the watch now follows the new file */
         update_window_title(a);
         app_vault_rescan(a);
@@ -21545,6 +21708,7 @@ static void action_save_as       (App* a) {
         fprintf(stderr, "saved (as) %s\n", picked);
     } else {
         fprintf(stderr, "save-as failed: %s\n", picked);
+        app_notify(a, "save failed -- the file could not be written");
     }
 }
 static void action_new_file      (App* a) {
@@ -21579,28 +21743,14 @@ static void action_rename        (App* a) {
         snprintf(picked, sizeof picked, "%s", a->tinput_text);
     }
     if (strcmp(picked, a->note_path) == 0) return;
-    /* Snapshot basenames before the move so we can update backlinks. */
-    char old_base[256], new_base[256];
-    basename_no_md(a->note_path, old_base, sizeof old_base);
-    basename_no_md(picked,        new_base, sizeof new_base);
-    if (buffer_save(&a->buf, picked) == 0) {
-        remove(a->note_path);
-        free(a->note_path);
-        a->note_path = strdup(picked);
-        note_stamp_sync(a);          /* the watch now follows the new file */
-        update_window_title(a);
-        app_vault_rescan(a);
-        a->vault.selected = vault_index_of(&a->vault, picked);
-        int touched = update_backlinks_in_vault(a, old_base, new_base);
-        char msg[160];
-        if (touched > 0)
-            snprintf(msg, sizeof msg,
-                "renamed: updated [[%.40s]] -> [[%.40s]] in %d file(s)",
-                old_base, new_base, touched);
-        else
-            snprintf(msg, sizeof msg, "renamed (no backlinks to update)");
-        app_notify(a, msg);
-    }
+    /* Move the file itself rather than saving the buffer to the new name and
+     * deleting the old one: for an image the buffer is a synthesized embed,
+     * which used to replace the picture with a line of markdown. Unsaved
+     * edits stay unsaved, now against the new path. */
+    char src[1024];
+    snprintf(src, sizeof src, "%s", a->note_path);
+    path_to_forward(picked);
+    vault_move(a, src, picked, "renamed");
 }
 static void action_open_file     (App* a) {
     /* Native file picker so the user can open ANY .md on disk, not just
@@ -22885,7 +23035,8 @@ static void app_event(App* a, const SDL_Event* e)
                             target[n] = 0;
                             const char* found = NULL;
                             for (size_t v = 0; v < a->vault.count; ++v) {
-                                if (a->vault.items[v].is_dir) continue;
+                                if (a->vault.items[v].is_dir ||
+                                    a->vault.items[v].is_other) continue;
                                 char base[256];
                                 snprintf(base, sizeof base, "%s",
                                          a->vault.items[v].name);
@@ -23176,7 +23327,7 @@ static void app_event(App* a, const SDL_Event* e)
                  * the loaded behavior — load the file. */
                 if (a->dnd_active) {
                     if (a->dnd_drop_target != -2) {
-                        if (confirm_discard(a)) dnd_finish_move(a);
+                        dnd_finish_move(a);   /* open tabs follow the file */
                     }
                     dnd_reset(a);
                 } else if (a->dnd_armed) {
@@ -23955,7 +24106,8 @@ static void app_event(App* a, const SDL_Event* e)
                             /* Find a vault item whose basename (sans .md)
                              * matches the wiki target, case-insensitively. */
                             for (size_t v = 0; v < a->vault.count; ++v) {
-                                if (a->vault.items[v].is_dir) continue;
+                                if (a->vault.items[v].is_dir ||
+                                    a->vault.items[v].is_other) continue;
                                 char base[256];
                                 snprintf(base, sizeof base, "%s",
                                          a->vault.items[v].name);

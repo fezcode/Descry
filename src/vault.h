@@ -10,6 +10,7 @@ typedef struct {
     int   depth;       /* 0 = top of vault; increases per subdir    */
     int   is_dir;      /* 1 = folder, 0 = file                      */
     int   is_image;    /* 1 = image file (.png/.jpg/.gif/.webp/...) */
+    int   is_other;    /* 1 = listed but not openable (.json, .diff, ...) */
     int   collapsed;   /* only meaningful when is_dir; 1 = hide kids */
 } VaultItem;
 
@@ -24,11 +25,16 @@ typedef struct {
 void   vault_init  (Vault* v);
 void   vault_free  (Vault* v);
 
-/* Scan `dir` for *.md files (top-level only for v0.7), populate v->items
- * sorted by filename. Returns the number of items found, or -1 on error. */
+/* Scan `dir` recursively for notes, images and folders, populate v->items
+ * in tree order (by path, with '/' sorting first, so each folder's contents
+ * directly follow it). Returns the number of items found. */
 int    vault_scan  (Vault* v, const char* dir);
 
 int    vault_index_of(const Vault* v, const char* path);
+
+/* 1 if Descry can open `path`: a note (.md/.markdown/.txt) or an image.
+ * Everything else is listed in the sidebar but not opened. */
+int    vault_path_openable(const char* path);
 
 /* Open a native file picker (modal) and return a heap-allocated path on
  * success, or NULL if the user cancelled / on platforms without an impl.

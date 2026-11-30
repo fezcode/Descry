@@ -92,9 +92,16 @@ static void items_reserve(Vault* v, size_t extra)
 
 static int item_cmp_path(const void* a, const void* b)
 {
-    const VaultItem* ia = a;
-    const VaultItem* ib = b;
-    return strcmp(ia->path, ib->path);
+    /* Byte order, except '/' sorts below every other byte. The sidebar tree
+     * is drawn straight from this order, and plain strcmp puts "A-2" between
+     * "A" and "A/x" ('-', ' ', '!', '.' are all below '/'), so A's children
+     * would be drawn under its sibling A-2. */
+    const unsigned char* pa = (const unsigned char*)((const VaultItem*)a)->path;
+    const unsigned char* pb = (const unsigned char*)((const VaultItem*)b)->path;
+    while (*pa && *pa == *pb) { ++pa; ++pb; }
+    int ca = *pa == '/' ? 1 : *pa;
+    int cb = *pb == '/' ? 1 : *pb;
+    return ca - cb;
 }
 
 static void scan_recursive(Vault* v, const char* dir, int depth)
@@ -105,7 +112,8 @@ static void scan_recursive(Vault* v, const char* dir, int depth)
     while ((ent = readdir(d)) != NULL) {
         if (ent->d_name[0] == '.') continue;
         char path[1024];
-        snprintf(path, sizeof path, "%s/%s", dir, ent->d_name);
+        int pn = snprintf(path, sizeof path, "%s/%s", dir, ent->d_name);
+        if (pn < 0 || pn >= (int)sizeof path) continue;   /* would be cut short */
         /* A link (symlink, or junction on Windows) is followed only when it
          * lands back inside the vault. Otherwise a shared vault could carry
          * a link to any file on the machine, and saving, renaming (which
@@ -127,27 +135,34 @@ static void scan_recursive(Vault* v, const char* dir, int depth)
         if (is_link && !path_resolves_under(path, v->dir)) continue;
         struct stat st;
         if (stat(path, &st) != 0) continue;
-        if ((st.st_mode & S_IFMT) == S_IFDIR) {
-            items_reserve(v, 1);
-            v->items[v->count].name      = strdup(ent->d_name);
-            v->items[v->count].path      = strdup(path);
-            v->items[v->count].depth     = depth;
-            v->items[v->count].is_dir    = 1;
-            v->items[v->count].is_image  = 0;
-            v->items[v->count].collapsed = 0;
-            v->count++;
-            if (depth < 8) scan_recursive(v, path, depth + 1);
-        } else if ((st.st_mode & S_IFMT) == S_IFREG &&
-                   (has_note_ext(ent->d_name) || has_image_ext(ent->d_name))) {
-            items_reserve(v, 1);
-            v->items[v->count].name      = strdup(ent->d_name);
-            v->items[v->count].path      = strdup(path);
-            v->items[v->count].depth     = depth;
-            v->items[v->count].is_dir    = 0;
-            v->items[v->count].is_image  = has_image_ext(ent->d_name);
-            v->items[v->count].collapsed = 0;
-            v->count++;
+        int is_dir = (st.st_mode & S_IFMT) == S_IFDIR;
+        if (!is_dir && (st.st_mode & S_IFMT) != S_IFREG) continue;
+        /* A linked folder that leads back to one of its own ancestors would
+         * be walked again and again down to the depth cap, listing the same
+         * files many times over. List it, but don't descend. */
+        int descend = is_dir && depth < 8;
+        if (descend && is_link) {
+            char tgt[1024], here[1024];
+            if (path_canon_existing(path, tgt, sizeof tgt) &&
+                path_canon_existing(dir, here, sizeof here)) {
+                size_t tl = strlen(tgt);
+                if (strncmp(here, tgt, tl) == 0 &&
+                    (here[tl] == 0 || here[tl] == '/'))
+                    descend = 0;
+            }
         }
+        int image = !is_dir && has_image_ext(ent->d_name);
+        int note  = !is_dir && has_note_ext(ent->d_name);
+        items_reserve(v, 1);
+        VaultItem* it = &v->items[v->count++];
+        it->name      = strdup(ent->d_name);
+        it->path      = strdup(path);
+        it->depth     = depth;
+        it->is_dir    = is_dir;
+        it->is_image  = image;
+        it->is_other  = !is_dir && !image && !note;
+        it->collapsed = 0;
+        if (descend) scan_recursive(v, path, depth + 1);
     }
     closedir(d);
 }
@@ -173,6 +188,13 @@ int vault_scan(Vault* v, const char* dir)
     scan_recursive(v, dir, 0);
     qsort(v->items, v->count, sizeof(VaultItem), item_cmp_path);
     return (int)v->count;
+}
+
+int vault_path_openable(const char* path)
+{
+    if (!path) return 0;
+    const char* name = vault_basename(path);
+    return has_note_ext(name) || has_image_ext(name);
 }
 
 int vault_index_of(const Vault* v, const char* path)

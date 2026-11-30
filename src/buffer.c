@@ -271,7 +271,8 @@ int buffer_save(Buffer* b, const char* path)
     FILE* f = fopen(path, "wb");
     if (!f) return -1;
     size_t w = fwrite(b->data, 1, b->len, f);
-    fclose(f);
+    /* fclose flushes; a write that only fails then (disk full) counts too. */
+    if (fclose(f) != 0) return -1;
     if (w != b->len) return -1;
     b->saved_head = b->op_head;
     b->dirty = false;
