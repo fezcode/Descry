@@ -586,6 +586,28 @@ typedef struct {
     int      picker_channel;         /* 0=R, 1=G, 2=B, 3=A */
     int      picker_scroll;
 
+    /* Theme grid overlay (main.c "theme grid"). */
+    bool     themes_active;
+    int      themes_sel;             /* index into themes_vis, -1 none   */
+    int      themes_hover;           /* card under the mouse, -1 none    */
+    int      themes_scroll;          /* px                               */
+    int      themes_orig;            /* settings_theme_idx at open       */
+    char     themes_q[48];           /* type-to-filter text              */
+    size_t   themes_qlen;
+    int      themes_vis[512];        /* g_themes indices that match      */
+    int      themes_vis_n;
+
+    /* Font grid overlay (main.c "font grid"). */
+#define FONTS_MAX_PREVIEW 64         /* = size of g_font_choices        */
+    bool     fonts_active;
+    int      fonts_slot;             /* SET_FONT / SET_FONT_IDE / _MONO  */
+    int      fonts_sel;              /* card index; last = "other file"  */
+    int      fonts_hover;
+    int      fonts_scroll;
+    int      fonts_orig;             /* the slot's font at open, or -1   */
+    struct Font* fonts_prev[FONTS_MAX_PREVIEW];   /* card faces, lazy    */
+    bool     fonts_prev_tried[FONTS_MAX_PREVIEW];
+
     /* Chrome bar hover tracking — which top-bar button is the mouse over
      * right now? -1 if none. Indices match enum ChromeButton in main.c. */
     int      chrome_hover;

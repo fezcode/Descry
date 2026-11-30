@@ -304,21 +304,36 @@ static void draw_rrect(SDL_Renderer* r, SDL_Rect rect, int radius)
     SDL_RenderDrawLine(r, x0 + rad,     y0 + h - 1, x0 + w - rad - 1, y0 + h - 1);
     SDL_RenderDrawLine(r, x0,           y0 + rad,   x0,               y0 + h - rad - 1);
     SDL_RenderDrawLine(r, x0 + w - 1,   y0 + rad,   x0 + w - 1,       y0 + h - rad - 1);
-    /* Corner arcs (Bresenham circle). */
-    int dx = rad, dy = 0, err = 0;
-    while (dx >= dy) {
-        SDL_RenderDrawPoint(r, x0 + rad - dx,             y0 + rad - dy);
-        SDL_RenderDrawPoint(r, x0 + rad - dy,             y0 + rad - dx);
-        SDL_RenderDrawPoint(r, x0 + w - rad - 1 + dx,     y0 + rad - dy);
-        SDL_RenderDrawPoint(r, x0 + w - rad - 1 + dy,     y0 + rad - dx);
-        SDL_RenderDrawPoint(r, x0 + rad - dx,             y0 + h - rad - 1 + dy);
-        SDL_RenderDrawPoint(r, x0 + rad - dy,             y0 + h - rad - 1 + dx);
-        SDL_RenderDrawPoint(r, x0 + w - rad - 1 + dx,     y0 + h - rad - 1 + dy);
-        SDL_RenderDrawPoint(r, x0 + w - rad - 1 + dy,     y0 + h - rad - 1 + dx);
-        dy++;
-        if (err <= 0) err += 2 * dy + 1;
-        if (err > 0) { dx--; err -= 2 * dx + 1; }
+    /* Corner arcs, anti-aliased: every pixel of each corner square gets
+     * the stroke color at the alpha of how much a 1 px ring of radius
+     * rad - 0.5 (centred on the corner's arc centre) covers it. A plain
+     * Bresenham circle here left visibly stair-stepped corners next to
+     * the smooth fills from pill_draw. */
+    Uint8 cr, cg, cb, ca;
+    SDL_GetRenderDrawColor(r, &cr, &cg, &cb, &ca);
+    SDL_BlendMode bm;
+    SDL_GetRenderDrawBlendMode(r, &bm);
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+    float rr = (float)rad - 0.5f;
+    for (int py = 0; py < rad; ++py) {
+        for (int px = 0; px < rad; ++px) {
+            /* Distance from the arc centre (rad, rad) to the pixel centre,
+             * in the top-left corner's frame; the other three mirror it. */
+            float fx = (float)rad - ((float)px + 0.5f);
+            float fy = (float)rad - ((float)py + 0.5f);
+            float d  = sqrtf(fx * fx + fy * fy);
+            float cov = 1.0f - fabsf(d - rr);
+            if (cov <= 0.0f) continue;
+            if (cov > 1.0f) cov = 1.0f;
+            SDL_SetRenderDrawColor(r, cr, cg, cb, (Uint8)(ca * cov + 0.5f));
+            SDL_RenderDrawPoint(r, x0 + px,         y0 + py);
+            SDL_RenderDrawPoint(r, x0 + w - 1 - px, y0 + py);
+            SDL_RenderDrawPoint(r, x0 + px,         y0 + h - 1 - py);
+            SDL_RenderDrawPoint(r, x0 + w - 1 - px, y0 + h - 1 - py);
+        }
     }
+    SDL_SetRenderDrawColor(r, cr, cg, cb, ca);
+    SDL_SetRenderDrawBlendMode(r, bm);
 }
 
 /* Shared "card" for every modal overlay: a soft drop-shadow rect 4px
@@ -334,29 +349,37 @@ static ScrInk g_scr_card_ink = SCR_GOLD;
 
 static void overlay_card(App* a, SDL_Rect box)
 {
+    /* Scriptorium: every card is hemmed with a row of cross stitches (two
+     * deep when the card is big enough to spare the room). The hem goes in
+     * a margin around the box, not inside it: callers lay their content
+     * out against `box`, and stitches inside it ran under titles, buttons,
+     * prompts and scrollbars. */
+    int depth = 0, m = 0;
+    if (scriptorium_on(a) && box.w > 60 && box.h > 40) {
+        depth = (box.w > 260 && box.h > 120) ? 2 : 1;
+        m = 3 + depth * scr_cell(a->scriptorium);
+    }
+    SDL_Rect card = { box.x - m, box.y - m, box.w + 2 * m, box.h + 2 * m };
+
     SDL_SetRenderDrawColor(a->renderer, 0, 0, 0, 90);
-    SDL_Rect shadow = { box.x + 4, box.y + 4, box.w, box.h };
+    SDL_Rect shadow = { card.x + 4, card.y + 4, card.w, card.h };
     fill_rrect(a->renderer, shadow, CARD_RADIUS);
 
     SDL_Color obg = overlay_bg(a);
     SDL_SetRenderDrawColor(a->renderer, obg.r, obg.g, obg.b, 250);
-    fill_rrect(a->renderer, box, CARD_RADIUS);
+    fill_rrect(a->renderer, card, CARD_RADIUS);
 
     SDL_SetRenderDrawColor(a->renderer,
         a->fg_muted.r, a->fg_muted.g, a->fg_muted.b, 70);
-    draw_rrect(a->renderer, box, CARD_RADIUS);
+    draw_rrect(a->renderer, card, CARD_RADIUS);
 
     /* Knit: every card is a felt patch with a red running stitch. */
     if (knit_on(a) && box.w > 40 && box.h > 30)
         knit_running_stitch(a->knit, box, 5, (SDL_Color){ 184, 54, 44, 200 });
-    /* Scriptorium: every card is hemmed with a row of cross stitches (two
-     * deep when the card is big enough to spare the room). */
-    if (scriptorium_on(a) && box.w > 60 && box.h > 40) {
-        int depth = (box.w > 260 && box.h > 120) ? 2 : 1;
+    if (depth)
         scr_frame(a->scriptorium,
-                  (SDL_Rect){ box.x + 2, box.y + 2, box.w - 4, box.h - 4 },
+                  (SDL_Rect){ card.x + 2, card.y + 2, card.w - 4, card.h - 4 },
                   depth, g_scr_card_ink);
-    }
 }
 
 /* ----------------------------- theme presets ---------------------------- */
@@ -12651,7 +12674,9 @@ static const MenuItem MENU_GO[] = {
     { NULL, NULL, NULL }
 };
 static void action_about         (App* a);
+static void action_themes        (App* a);
 static const MenuItem MENU_HELP[] = {
+    { "Themes\xe2\x80\xa6",   NULL, action_themes },
     { "Keybindings\xe2\x80\xa6","F1", action_keybindings },
     { "Color Picker\xe2\x80\xa6",NULL,action_colors },
     { "About Descry\xe2\x80\xa6",NULL, action_about },
@@ -14695,6 +14720,8 @@ typedef struct ColorSlot { const char* label; const char* key; } ColorSlot;
 #define COLOR_SLOT_COUNT 14
 extern const ColorSlot g_color_slots[COLOR_SLOT_COUNT];
 static SDL_Color* color_slot_ptr(App* a, int idx);
+static void themes_open(App* a);    /* the theme grid, below the picker */
+static void fonts_open(App* a, int slot);   /* the font grid, after it */
 
 typedef enum {
     SET_THEME,
@@ -14738,7 +14765,9 @@ typedef enum {
  * the keybind overlay, which is a startling UX moment. */
 static bool settings_is_enter_only_row(SettingsRow r)
 {
-    return r == SET_KEYBINDINGS || r == SET_COLORS ||
+    return r == SET_THEME       ||
+           r == SET_FONT || r == SET_FONT_IDE || r == SET_FONT_MONO ||
+           r == SET_KEYBINDINGS || r == SET_COLORS ||
            r == SET_CONVERT_LF  || r == SET_RESET  ||
            r == SET_LOG_LOCATION;
 }
@@ -14873,10 +14902,9 @@ static void settings_adjust(App* a, SettingsRow r, int dir)
     bool need_reload_fonts = false;
     switch (r) {
         case SET_THEME: {
-            int n = G_THEME_COUNT;
-            if (n == 0) break;
-            a->settings_theme_idx = (a->settings_theme_idx + dir + n) % n;
-            theme_apply(a, a->settings_theme_idx);
+            /* Enter (or a click) on the Theme row opens the theme grid. */
+            (void)dir;
+            themes_open(a);
             break;
         }
         case SET_FONT: {
@@ -15729,8 +15757,10 @@ static const char* settings_hint_str(const App* a)
     bool on_font_row = (a->settings_selected == SET_FONT ||
                         a->settings_selected == SET_FONT_IDE ||
                         a->settings_selected == SET_FONT_MONO);
+    if (a->settings_selected == SET_THEME)
+        return "Up/Dn navigate  -  Enter or click: choose a theme  -  Esc save & close";
     return on_font_row
-        ? "Up/Dn navigate  -  Left/Right cycle  -  Enter: pick custom â¦  -  Esc save & close"
+        ? "Up/Dn navigate  -  Enter or click: choose a font  -  Esc save & close"
         : "Up/Dn navigate  -  Left/Right change  -  Esc save & close";
 }
 
@@ -15898,7 +15928,8 @@ static void render_settings(App* a)
     /* Hide while a sub-overlay (keybind/picker) is up so they don't render
      * stacked. Settings state is preserved so closing the sub-overlay
      * brings us right back. */
-    if (a->keybind_active || a->picker_active) return;
+    if (a->keybind_active || a->picker_active || a->themes_active ||
+        a->fonts_active) return;
 
     overlay_backdrop(a);
 
@@ -15954,7 +15985,10 @@ static void render_settings(App* a)
          * through, so showing chevrons would be misleading. */
         char val[260];
         settings_value_str(a, (SettingsRow)r, val, sizeof val);
-        bool is_enter_row = (r == SET_KEYBINDINGS || r == SET_COLORS ||
+        bool is_enter_row = (r == SET_THEME ||
+                             r == SET_FONT  || r == SET_FONT_IDE ||
+                             r == SET_FONT_MONO ||
+                             r == SET_KEYBINDINGS || r == SET_COLORS ||
                              r == SET_CONVERT_LF  || r == SET_RESET);
         if (sel && !is_enter_row) {
             int left_chev_x  = val_x - chev - 4;
@@ -16231,6 +16265,806 @@ static void render_picker(App* a)
                    box_x + 16,
                    box_y + box_h - 8 - rh + font_ascent(a->font_ide),
                    a->fg_muted);
+}
+
+/* ------------------------------ theme grid ------------------------------ */
+/* Every theme as a preview card in a grid (Settings → Theme, or the
+ * "themes" action). It layers over Settings the way the color picker does:
+ * Settings stays active but hidden, and closing the grid brings it back.
+ *
+ * Moving the selection previews that theme live. Enter or a click on a
+ * card keeps it; Esc or a click outside the panel puts back the palette
+ * that was there when the grid opened. Typing filters by name. */
+#define THEMES_CARD_W   196
+#define THEMES_CARD_H   104
+#define THEMES_GAP       12
+#define THEMES_MAX      512
+
+static Theme g_themes_saved;     /* the live palette when the grid opened */
+
+typedef struct {
+    SDL_Rect box;
+    int cols, grid_x, grid_top, grid_bot, pitch, content_h;
+} ThemesGeom;
+
+static bool themes_name_match(const char* name, const char* q)
+{
+    if (!q[0]) return true;
+    size_t nl = strlen(name), ql = strlen(q);
+    for (size_t i = 0; i + ql <= nl; ++i) {
+        size_t k = 0;
+        while (k < ql && tolower((unsigned char)name[i + k]) ==
+                         tolower((unsigned char)q[k])) k++;
+        if (k == ql) return true;
+    }
+    return false;
+}
+
+static void themes_geom(App* a, ThemesGeom* g)
+{
+    int lh = font_line_height(a->font_ide);
+    int bw = a->win_w - 80;
+    if (bw > 1060) bw = 1060;
+    if (bw < THEMES_CARD_W + 40) bw = THEMES_CARD_W + 40;
+    int bh = a->win_h - 100;
+    if (bh < 3 * lh + THEMES_CARD_H + 60) bh = 3 * lh + THEMES_CARD_H + 60;
+    g->box = (SDL_Rect){ (a->win_w - bw) / 2, 50, bw, bh };
+    int inner = bw - 40;
+    g->cols = (inner + THEMES_GAP) / (THEMES_CARD_W + THEMES_GAP);
+    if (g->cols < 1) g->cols = 1;
+    int used = g->cols * THEMES_CARD_W + (g->cols - 1) * THEMES_GAP;
+    g->grid_x   = g->box.x + (bw - used) / 2;
+    g->grid_top = g->box.y + 2 * lh + 30;
+    g->grid_bot = g->box.y + bh - lh - 20;
+    g->pitch    = THEMES_CARD_H + THEMES_GAP;
+    int rows = (a->themes_vis_n + g->cols - 1) / g->cols;
+    g->content_h = rows > 0 ? rows * g->pitch - THEMES_GAP : 0;
+}
+
+static void themes_clamp_scroll(App* a, const ThemesGeom* g)
+{
+    int max = g->content_h - (g->grid_bot - g->grid_top);
+    if (max < 0) max = 0;
+    if (a->themes_scroll > max) a->themes_scroll = max;
+    if (a->themes_scroll < 0)   a->themes_scroll = 0;
+}
+
+static SDL_Rect themes_card_rect(const App* a, const ThemesGeom* g, int k)
+{
+    int col = k % g->cols, row = k / g->cols;
+    return (SDL_Rect){ g->grid_x + col * (THEMES_CARD_W + THEMES_GAP),
+                       g->grid_top + row * g->pitch - a->themes_scroll,
+                       THEMES_CARD_W, THEMES_CARD_H };
+}
+
+/* The card under (x, y) as an index into themes_vis, or -1. Only counts
+ * the visible grid band, so a card scrolled under the header can't be hit. */
+static int themes_hit(App* a, int x, int y)
+{
+    ThemesGeom g; themes_geom(a, &g);
+    if (y < g.grid_top || y >= g.grid_bot) return -1;
+    for (int k = 0; k < a->themes_vis_n; ++k) {
+        SDL_Rect r = themes_card_rect(a, &g, k);
+        if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) return k;
+    }
+    return -1;
+}
+
+static void themes_ensure_visible(App* a)
+{
+    if (a->themes_sel < 0 || a->themes_sel >= a->themes_vis_n) return;
+    ThemesGeom g; themes_geom(a, &g);
+    int row = a->themes_sel / g.cols;
+    int top = row * g.pitch, bot = top + THEMES_CARD_H;
+    int view = g.grid_bot - g.grid_top;
+    if (top < a->themes_scroll)        a->themes_scroll = top;
+    if (bot > a->themes_scroll + view) a->themes_scroll = bot - view;
+    themes_clamp_scroll(a, &g);
+}
+
+/* Apply the selected card's theme (the live preview). */
+static void themes_preview(App* a)
+{
+    if (a->themes_sel < 0 || a->themes_sel >= a->themes_vis_n) return;
+    int idx = a->themes_vis[a->themes_sel];
+    if (idx == a->settings_theme_idx) return;
+    a->settings_theme_idx = idx;
+    theme_apply(a, idx);
+}
+
+/* Rebuild the visible list from the filter. Keeps the selected theme when
+ * it still matches; otherwise selects (and previews) the first match. */
+static void themes_refilter(App* a)
+{
+    int keep = (a->themes_sel >= 0 && a->themes_sel < a->themes_vis_n)
+               ? a->themes_vis[a->themes_sel] : a->settings_theme_idx;
+    a->themes_vis_n = 0;
+    for (int i = 0; i < G_THEME_COUNT && a->themes_vis_n < THEMES_MAX; ++i)
+        if (themes_name_match(g_themes[i].name, a->themes_q))
+            a->themes_vis[a->themes_vis_n++] = i;
+    a->themes_sel = a->themes_vis_n > 0 ? 0 : -1;
+    for (int k = 0; k < a->themes_vis_n; ++k)
+        if (a->themes_vis[k] == keep) { a->themes_sel = k; break; }
+    a->themes_hover = -1;
+    a->themes_scroll = 0;
+    themes_preview(a);
+    themes_ensure_visible(a);
+}
+
+static void themes_open(App* a)
+{
+    if (a->themes_active) return;
+    a->themes_active = true;
+    a->themes_orig   = a->settings_theme_idx;
+    theme_capture(a, &g_themes_saved);
+    a->themes_q[0]   = 0;
+    a->themes_qlen   = 0;
+    a->themes_sel    = -1;
+    a->themes_hover  = -1;
+    a->themes_scroll = 0;
+    themes_refilter(a);
+    /* Typing filters, so make sure text input is on in preview mode too. */
+    if (!SDL_IsTextInputActive()) SDL_StartTextInput();
+}
+
+/* keep = true keeps the previewed theme; false restores the one from open.
+ * Opened from Settings, Settings saves on its own close; opened on its own
+ * (palette, menu), the grid saves the kept theme itself. */
+static void themes_close(App* a, bool keep)
+{
+    if (!a->themes_active) return;
+    a->themes_active = false;
+    a->themes_hover  = -1;
+    if (!keep) {
+        a->settings_theme_idx = a->themes_orig;
+        if (a->themes_orig >= 0) {
+            theme_apply(a, a->themes_orig);
+        } else {
+            theme_set(a, &g_themes_saved);
+            for (size_t i = 0; i < a->doc.line_count; ++i)
+                a->doc.lines[i].cached_h = -1;
+        }
+        return;
+    }
+    if (!a->settings_active && a->settings_theme_idx != a->themes_orig &&
+        settings_persist(a) == 0)
+        app_notify(a, "theme saved (settings.lua)");
+}
+
+/* Shorten `s` with an ellipsis until it fits `w` px. Returns the length
+ * to draw; `buf` holds the shortened copy when one was needed. */
+static size_t themes_fit(Font* f, const char* s, int w, char* buf, size_t cap)
+{
+    size_t n = strlen(s);
+    if (font_measure(f, s, n) <= w) { snprintf(buf, cap, "%s", s); return n; }
+    while (n > 0) {
+        n--;
+        while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80) n--;
+        int len = snprintf(buf, cap, "%.*s\xe2\x80\xa6", (int)n, s);
+        if (len > 0 && font_measure(f, buf, (size_t)len) <= w) return (size_t)len;
+    }
+    buf[0] = 0;
+    return 0;
+}
+
+static void themes_fill(SDL_Renderer* r, SDL_Color c, int alpha, SDL_Rect rc)
+{
+    SDL_SetRenderDrawColor(r, c.r, c.g, c.b, (Uint8)alpha);
+    SDL_RenderFillRect(r, &rc);
+}
+
+/* One card: a miniature of the theme's window — sidebar, a heading, a
+ * line of text, a link and a #tag, a quote bar, and its status bar. */
+static void themes_draw_card(App* a, const Theme* t, SDL_Rect rc,
+                             bool sel, bool hov, bool current)
+{
+    SDL_Renderer* r = a->renderer;
+    Font* f = a->font_ide;
+    int asc = font_ascent(f), lh = font_line_height(f);
+
+    /* Frame: accent ring when selected, a softer one on hover. */
+    if (sel || hov) {
+        SDL_Color ring = sel ? a->fg_link : a->fg_muted;
+        SDL_SetRenderDrawColor(r, ring.r, ring.g, ring.b, 255);
+        SDL_Rect o = { rc.x - 3, rc.y - 3, rc.w + 6, rc.h + 6 };
+        fill_rrect(r, o, 9);
+        SDL_Color obg = overlay_bg(a);
+        SDL_SetRenderDrawColor(r, obg.r, obg.g, obg.b, 255);
+        SDL_Rect gap = { rc.x - 1, rc.y - 1, rc.w + 2, rc.h + 2 };
+        fill_rrect(r, gap, 7);
+    }
+    SDL_SetRenderDrawColor(r, t->fg_muted.r, t->fg_muted.g, t->fg_muted.b, 255);
+    fill_rrect(r, rc, 6);
+    SDL_Rect in = { rc.x + 1, rc.y + 1, rc.w - 2, rc.h - 2 };
+    SDL_SetRenderDrawColor(r, t->bg.r, t->bg.g, t->bg.b, 255);
+    fill_rrect(r, in, 5);
+
+    /* Sidebar with a few "files", one of them active. */
+    int sb_w = 34, st_h = 14;
+    SDL_Rect sb = { in.x, in.y + 6, sb_w, in.h - 6 - st_h };
+    themes_fill(r, t->bg_sidebar, 255, sb);
+    for (int i = 0; i < 4; ++i) {
+        SDL_Rect row = { sb.x + 3, sb.y + 4 + i * 11, sb_w - 6, 8 };
+        if (i == 1) themes_fill(r, t->bg_sidebar_active, 255, row);
+        SDL_Rect ln = { row.x + 3, row.y + 3, (i % 2) ? 16 : 22, 2 };
+        themes_fill(r, i == 1 ? t->fg : t->fg_muted, 200, ln);
+    }
+
+    /* Status bar along the bottom with the cursor color as a caret dot. */
+    SDL_Rect st = { in.x, in.y + in.h - st_h, in.w, st_h };
+    themes_fill(r, t->bg_status, 255, st);
+    SDL_Rect stt = { st.x + sb_w + 8, st.y + 6, 28, 2 };
+    themes_fill(r, t->fg_status, 220, stt);
+
+    /* Content: the theme's name as the heading. */
+    int cx = in.x + sb_w + 10, cw = in.x + in.w - 8 - cx;
+    int y = in.y + 8;
+    char buf[96];
+    int  nw = cw - (current ? 12 : 0);
+    /* Cards drop a league prefix ("NBA: ", "EPL: ") so the club names
+     * fit; typing "nba" still finds them. */
+    const char* name = t->name;
+    const char* colon = strstr(name, ": ");
+    if (colon && colon - name <= 4) name = colon + 2;
+    size_t n = themes_fit(f, name, nw, buf, sizeof buf);
+    font_draw_line(f, buf, n, cx, y + asc, t->fg_heading);
+    if (current) {
+        /* A dot for the theme that was in use when the grid opened. */
+        SDL_Rect dot = { in.x + in.w - 12, y + lh / 2 - 3, 6, 6 };
+        SDL_SetRenderDrawColor(r, t->fg_link.r, t->fg_link.g, t->fg_link.b, 255);
+        fill_rrect(r, dot, 3);
+    }
+    y += lh + 6;
+
+    /* Two lines of body "text". */
+    SDL_Rect t1 = { cx, y, cw, 3 };
+    themes_fill(r, t->fg, 210, t1);
+    SDL_Rect t2 = { cx, y + 7, cw * 3 / 4, 3 };
+    themes_fill(r, t->fg, 210, t2);
+    y += 15;
+
+    /* A selection highlight with the cursor in it. */
+    SDL_Rect hl = { cx, y, cw / 2, 9 };
+    themes_fill(r, t->bg_selection, t->bg_selection.a, hl);
+    SDL_Rect cur = { cx + cw / 2, y - 1, 2, 11 };
+    themes_fill(r, t->fg_cursor, 255, cur);
+    y += 14;
+
+    /* A link (underlined) and a #tag chip. */
+    SDL_Color tag = (t->flags & THEME_TAG_COLOR) ? t->fg_tag : t->fg_link;
+    int lw = cw * 2 / 5;
+    SDL_Rect l1 = { cx, y + 2, lw, 3 };
+    themes_fill(r, t->fg_link, 255, l1);
+    SDL_Rect l2 = { cx, y + 7, lw, 1 };
+    themes_fill(r, t->fg_link, 150, l2);
+    SDL_Rect chip = { cx + lw + 8, y, cw / 4, 10 };
+    themes_fill(r, tag, 60, chip);
+    SDL_Rect cht = { chip.x + 3, chip.y + 4, chip.w - 6, 2 };
+    themes_fill(r, tag, 255, cht);
+    y += 15;
+
+    /* A quote: bar plus a line in the quote color, on a code-bg block. */
+    if (y + 10 <= st.y - 2) {
+        SDL_Rect code = { cx + cw / 2 + 4, y, cw / 2 - 4, 10 };
+        themes_fill(r, t->bg_code, 255, code);
+        SDL_Rect qb = { cx, y, 2, 10 };
+        themes_fill(r, (t->flags & THEME_QUOTE_BAR) ? t->fg_link : t->fg_quote,
+                    255, qb);
+        SDL_Rect ql = { cx + 6, y + 4, cw / 2 - 12, 2 };
+        themes_fill(r, t->fg_quote, 230, ql);
+    }
+}
+
+static void render_themes(App* a)
+{
+    if (!a->themes_active) return;
+    overlay_backdrop(a);
+
+    ThemesGeom g; themes_geom(a, &g);
+    themes_clamp_scroll(a, &g);
+    overlay_card(a, g.box);
+
+    Font* f = a->font_ide;
+    int lh = font_line_height(f), asc = font_ascent(f);
+    int bx = g.box.x, by = g.box.y, bw = g.box.w, bh = g.box.h;
+
+    /* Title, with the count on the right. */
+    font_draw_line(f, "Themes", 6, bx + 20, by + 12 + asc, a->fg_link);
+    char cnt[48];
+    int cn = a->themes_qlen
+        ? snprintf(cnt, sizeof cnt, "%d of %d", a->themes_vis_n, G_THEME_COUNT)
+        : snprintf(cnt, sizeof cnt, "%d themes", G_THEME_COUNT);
+    if (cn > 0)
+        font_draw_line(f, cnt, (size_t)cn,
+                       bx + bw - 20 - font_measure(f, cnt, (size_t)cn),
+                       by + 12 + asc, a->fg_muted);
+
+    /* Filter field. */
+    int fy = by + 12 + lh + 6;
+    SDL_Rect field = { bx + 20, fy, bw - 40, lh + 4 };
+    SDL_SetRenderDrawColor(a->renderer, a->bg_code.r, a->bg_code.g,
+                           a->bg_code.b, 255);
+    fill_rrect(a->renderer, field, 4);
+    SDL_SetRenderDrawColor(a->renderer, a->fg_muted.r, a->fg_muted.g,
+                           a->fg_muted.b, 90);
+    draw_rrect(a->renderer, field, 4);
+    int tx = field.x + 8, ty = fy + 2 + asc;
+    if (a->themes_qlen) {
+        font_draw_line(f, a->themes_q, a->themes_qlen, tx, ty, a->fg);
+        int cxp = tx + font_measure(f, a->themes_q, a->themes_qlen) + 1;
+        SDL_Rect caret = { cxp, fy + 4, 2, lh - 4 };
+        themes_fill(a->renderer, a->fg_cursor, 255, caret);
+    } else {
+        const char* ph = "Type to filter themes";
+        font_draw_line(f, ph, strlen(ph), tx, ty, a->fg_muted);
+    }
+
+    /* The grid, clipped to its band (with room for the selection ring). */
+    SDL_Rect clip = { bx + 4, g.grid_top - 4, bw - 8, g.grid_bot - g.grid_top + 8 };
+    SDL_RenderSetClipRect(a->renderer, &clip);
+    for (int k = 0; k < a->themes_vis_n; ++k) {
+        SDL_Rect rc = themes_card_rect(a, &g, k);
+        if (rc.y + rc.h < g.grid_top - 4 || rc.y > g.grid_bot + 4) continue;
+        int idx = a->themes_vis[k];
+        themes_draw_card(a, &g_themes[idx], rc, k == a->themes_sel,
+                         k == a->themes_hover, idx == a->themes_orig);
+    }
+    SDL_RenderSetClipRect(a->renderer, NULL);
+    if (a->themes_vis_n == 0) {
+        const char* none = "No theme matches";
+        font_draw_line(f, none, strlen(none),
+                       bx + (bw - font_measure(f, none, strlen(none))) / 2,
+                       g.grid_top + 20 + asc, a->fg_muted);
+    }
+
+    /* Scroll thumb when the grid is taller than its band. */
+    int view = g.grid_bot - g.grid_top;
+    if (g.content_h > view && view > 0) {
+        int th = view * view / g.content_h;
+        if (th < 24) th = 24;
+        int ty2 = g.grid_top + (int)((long long)(view - th) * a->themes_scroll /
+                                     (g.content_h - view));
+        SDL_Rect thumb = { bx + bw - 9, ty2, 4, th };
+        SDL_SetRenderDrawColor(a->renderer, a->fg_muted.r, a->fg_muted.g,
+                               a->fg_muted.b, 150);
+        fill_rrect(a->renderer, thumb, 2);
+    }
+
+    const char* hint =
+        "Arrows preview  \xc2\xb7  Enter or click keeps  \xc2\xb7  "
+        "Esc puts the old theme back";
+    font_draw_line(f, hint, strlen(hint), bx + 20,
+                   by + bh - 12 - lh + asc, a->fg_muted);
+}
+
+/* Keys while the grid is up. Everything is swallowed so nothing reaches
+ * the Settings panel underneath or the editor behind it. */
+static void themes_key(App* a, SDL_Keycode k)
+{
+    int n = a->themes_vis_n;
+    if (k == SDLK_ESCAPE) { themes_close(a, false); return; }
+    if (k == SDLK_RETURN || k == SDLK_KP_ENTER) {
+        if (n > 0) { themes_preview(a); themes_close(a, true); }
+        return;
+    }
+    if (k == SDLK_BACKSPACE) {
+        if (a->themes_qlen > 0) {
+            size_t q = a->themes_qlen - 1;
+            while (q > 0 && ((unsigned char)a->themes_q[q] & 0xC0) == 0x80) q--;
+            a->themes_qlen = q;
+            a->themes_q[q] = 0;
+            themes_refilter(a);
+        }
+        return;
+    }
+    if (n == 0) return;
+    ThemesGeom g; themes_geom(a, &g);
+    int page = (g.grid_bot - g.grid_top) / g.pitch;
+    if (page < 1) page = 1;
+    int s = a->themes_sel < 0 ? 0 : a->themes_sel;
+    switch (k) {
+        case SDLK_LEFT:     s -= 1;               break;
+        case SDLK_RIGHT:    s += 1;               break;
+        case SDLK_UP:       s -= g.cols;          break;
+        case SDLK_DOWN:     s += g.cols;          break;
+        case SDLK_PAGEUP:   s -= g.cols * page;   break;
+        case SDLK_PAGEDOWN: s += g.cols * page;   break;
+        case SDLK_HOME:     s = 0;                break;
+        case SDLK_END:      s = n - 1;            break;
+        default: return;
+    }
+    if (s < 0) s = (k == SDLK_UP || k == SDLK_PAGEUP) ? a->themes_sel % g.cols : 0;
+    if (s < 0) s = 0;
+    if (s >= n) s = n - 1;
+    a->themes_sel = s;
+    themes_preview(a);
+    themes_ensure_visible(a);
+}
+
+static void themes_text(App* a, const char* t)
+{
+    size_t in = strlen(t);
+    if (in == 0 || (unsigned char)t[0] < 0x20) return;
+    if (a->themes_qlen + in >= sizeof a->themes_q) return;
+    memcpy(a->themes_q + a->themes_qlen, t, in);
+    a->themes_qlen += in;
+    a->themes_q[a->themes_qlen] = 0;
+    themes_refilter(a);
+}
+
+/* Left click: a card keeps that theme, the panel itself does nothing,
+ * outside the panel cancels (same as Esc). */
+static void themes_click(App* a, int x, int y)
+{
+    ThemesGeom g; themes_geom(a, &g);
+    bool inside = x >= g.box.x && x < g.box.x + g.box.w &&
+                  y >= g.box.y && y < g.box.y + g.box.h;
+    if (!inside) { themes_close(a, false); return; }
+    int k = themes_hit(a, x, y);
+    if (k < 0) return;
+    a->themes_sel = k;
+    themes_preview(a);
+    themes_close(a, true);
+}
+
+static void themes_wheel(App* a, int dy)
+{
+    ThemesGeom g; themes_geom(a, &g);
+    a->themes_scroll -= dy * g.pitch / 2;
+    themes_clamp_scroll(a, &g);
+}
+
+/* ------------------------------- font grid ------------------------------- */
+/* Settings → IDE font / Text font / Code font: every known font as a card
+ * that shows itself, with a last card for picking any .ttf/.otf from disk.
+ * Layered over Settings the same way as the theme grid: Settings stays
+ * active but hidden, and Esc (or a click outside) returns to it unchanged.
+ *
+ * There is no live preview: reloading every font on each arrow press would
+ * stutter, and the card already shows the face. Enter or a click applies it
+ * to the slot (rolled back if the file won't load). */
+#define FONTS_CARD_W   300
+#define FONTS_CARD_H   112
+#define FONTS_GAP       12
+#define FONTS_SAMPLE_PX 18
+
+typedef struct {
+    SDL_Rect box;
+    int cols, grid_x, grid_top, grid_bot, pitch, content_h;
+} FontsGeom;
+
+/* Cards: one per g_font_choices entry, plus the "Other font file" card. */
+static int fonts_card_count(void) { return g_font_choice_count + 1; }
+
+static char* fonts_slot_cfg(App* a, int slot, int** idx, int* style,
+                            const char** label)
+{
+    switch (slot) {
+        case SET_FONT_IDE:
+            *idx = &a->settings_font_idx_ide; *style = a->cfg_font_style_ide;
+            *label = "IDE font";  return a->cfg_font_path_ide;
+        case SET_FONT_MONO:
+            *idx = &a->settings_font_idx_mono; *style = a->cfg_font_style_mono;
+            *label = "Code font"; return a->cfg_font_path_mono;
+        default:
+            *idx = &a->settings_font_idx; *style = a->cfg_font_style;
+            *label = "Text font"; return a->cfg_font_path;
+    }
+}
+
+static void fonts_geom(App* a, FontsGeom* g)
+{
+    int lh = font_line_height(a->font_ide);
+    int bw = a->win_w - 80;
+    if (bw > 1000) bw = 1000;
+    if (bw < FONTS_CARD_W + 40) bw = FONTS_CARD_W + 40;
+    int bh = a->win_h - 100;
+    if (bh < 2 * lh + FONTS_CARD_H + 60) bh = 2 * lh + FONTS_CARD_H + 60;
+    g->box = (SDL_Rect){ (a->win_w - bw) / 2, 50, bw, bh };
+    int inner = bw - 40;
+    g->cols = (inner + FONTS_GAP) / (FONTS_CARD_W + FONTS_GAP);
+    if (g->cols < 1) g->cols = 1;
+    int used = g->cols * FONTS_CARD_W + (g->cols - 1) * FONTS_GAP;
+    g->grid_x   = g->box.x + (bw - used) / 2;
+    g->grid_top = g->box.y + lh + 30;
+    g->grid_bot = g->box.y + bh - lh - 20;
+    g->pitch    = FONTS_CARD_H + FONTS_GAP;
+    int n = fonts_card_count();
+    int rows = (n + g->cols - 1) / g->cols;
+    g->content_h = rows > 0 ? rows * g->pitch - FONTS_GAP : 0;
+}
+
+static void fonts_clamp_scroll(App* a, const FontsGeom* g)
+{
+    int max = g->content_h - (g->grid_bot - g->grid_top);
+    if (max < 0) max = 0;
+    if (a->fonts_scroll > max) a->fonts_scroll = max;
+    if (a->fonts_scroll < 0)   a->fonts_scroll = 0;
+}
+
+static SDL_Rect fonts_card_rect(const App* a, const FontsGeom* g, int k)
+{
+    int col = k % g->cols, row = k / g->cols;
+    return (SDL_Rect){ g->grid_x + col * (FONTS_CARD_W + FONTS_GAP),
+                       g->grid_top + row * g->pitch - a->fonts_scroll,
+                       FONTS_CARD_W, FONTS_CARD_H };
+}
+
+static int fonts_hit(App* a, int x, int y)
+{
+    FontsGeom g; fonts_geom(a, &g);
+    if (y < g.grid_top || y >= g.grid_bot) return -1;
+    int n = fonts_card_count();
+    for (int k = 0; k < n; ++k) {
+        SDL_Rect r = fonts_card_rect(a, &g, k);
+        if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) return k;
+    }
+    return -1;
+}
+
+static void fonts_ensure_visible(App* a)
+{
+    FontsGeom g; fonts_geom(a, &g);
+    int row = a->fonts_sel / g.cols;
+    int top = row * g.pitch, bot = top + FONTS_CARD_H;
+    int view = g.grid_bot - g.grid_top;
+    if (top < a->fonts_scroll)        a->fonts_scroll = top;
+    if (bot > a->fonts_scroll + view) a->fonts_scroll = bot - view;
+    fonts_clamp_scroll(a, &g);
+}
+
+static void fonts_free_previews(App* a)
+{
+    for (int i = 0; i < FONTS_MAX_PREVIEW; ++i) {
+        if (a->fonts_prev[i]) font_destroy(a->fonts_prev[i]);
+        a->fonts_prev[i] = NULL;
+        a->fonts_prev_tried[i] = false;
+    }
+}
+
+/* The card's own face, created on first draw in the slot's style. */
+static Font* fonts_preview(App* a, int i)
+{
+    if (i < 0 || i >= FONTS_MAX_PREVIEW) return NULL;
+    if (!a->fonts_prev_tried[i]) {
+        a->fonts_prev_tried[i] = true;
+        int* idx; int style; const char* label;
+        fonts_slot_cfg(a, a->fonts_slot, &idx, &style, &label);
+        a->fonts_prev[i] = font_create(a->renderer, g_font_choices[i].path,
+                                       FONTS_SAMPLE_PX, (FontStyle)style);
+    }
+    return a->fonts_prev[i];
+}
+
+static void fonts_open(App* a, int slot)
+{
+    if (a->fonts_active || a->themes_active) return;
+    a->fonts_active = true;
+    a->fonts_slot   = slot;
+    a->fonts_hover  = -1;
+    a->fonts_scroll = 0;
+    int* idx; int style; const char* label;
+    char* cfg = fonts_slot_cfg(a, slot, &idx, &style, &label);
+    int cur = font_choice_find(cfg);
+    a->fonts_orig = cur;
+    a->fonts_sel  = cur >= 0 ? cur : 0;
+    fonts_free_previews(a);
+    fonts_ensure_visible(a);
+}
+
+static void fonts_close(App* a)
+{
+    if (!a->fonts_active) return;
+    a->fonts_active = false;
+    a->fonts_hover  = -1;
+    fonts_free_previews(a);
+}
+
+/* Apply card `k` to the slot and close. The last card hands over to the
+ * native file picker, after the grid is down (never a dialog on top of it). */
+static void fonts_choose(App* a, int k)
+{
+    int slot = a->fonts_slot;
+    if (k == g_font_choice_count) {
+        fonts_close(a);
+        settings_pick_custom_font(a, (SettingsRow)slot);
+        return;
+    }
+    if (k < 0 || k >= g_font_choice_count) return;
+    fonts_close(a);
+    int* idx; int style; const char* label;
+    char* cfg = fonts_slot_cfg(a, slot, &idx, &style, &label);
+    if (!strcmp(cfg, g_font_choices[k].path)) return;
+    char prev[260];
+    int  prev_idx = *idx;
+    snprintf(prev, sizeof prev, "%s", cfg);
+    *idx = k;
+    snprintf(cfg, 260, "%s", g_font_choices[k].path);
+    if (app_reload_fonts(a) != 0) {
+        snprintf(cfg, 260, "%s", prev);
+        *idx = prev_idx;
+        app_reload_fonts(a);
+        app_notify(a, "font load failed (file isn't a usable TTF/OTF?)");
+        return;
+    }
+    char msg[200];
+    snprintf(msg, sizeof msg, "%s: %.140s", label, g_font_choices[k].name);
+    app_notify(a, msg);
+}
+
+static void fonts_draw_card(App* a, int k, SDL_Rect rc, bool sel, bool hov,
+                            bool current)
+{
+    SDL_Renderer* r = a->renderer;
+    Font* ui = a->font_ide;
+    int uasc = font_ascent(ui), ulh = font_line_height(ui);
+
+    if (sel || hov) {
+        SDL_Color ring = sel ? a->fg_link : a->fg_muted;
+        SDL_SetRenderDrawColor(r, ring.r, ring.g, ring.b, 255);
+        fill_rrect(r, (SDL_Rect){ rc.x - 3, rc.y - 3, rc.w + 6, rc.h + 6 }, 9);
+        SDL_Color obg = overlay_bg(a);
+        SDL_SetRenderDrawColor(r, obg.r, obg.g, obg.b, 255);
+        fill_rrect(r, (SDL_Rect){ rc.x - 1, rc.y - 1, rc.w + 2, rc.h + 2 }, 7);
+    }
+    SDL_SetRenderDrawColor(r, a->fg_muted.r, a->fg_muted.g, a->fg_muted.b, 90);
+    fill_rrect(r, rc, 6);
+    SDL_Rect in = { rc.x + 1, rc.y + 1, rc.w - 2, rc.h - 2 };
+    SDL_SetRenderDrawColor(r, a->bg.r, a->bg.g, a->bg.b, 255);
+    fill_rrect(r, in, 5);
+
+    int x = in.x + 12, w = in.w - 24;
+    char buf[160];
+    size_t n;
+
+    if (k == g_font_choice_count) {
+        /* The "any file" card. */
+        const char* t1 = "Other font file\xe2\x80\xa6";
+        const char* t2 = "Pick a .ttf or .otf from disk";
+        int y = in.y + (in.h - 2 * ulh - 6) / 2;
+        font_draw_line(ui, t1, strlen(t1), x, y + uasc, a->fg_link);
+        font_draw_line(ui, t2, strlen(t2), x, y + ulh + 6 + uasc, a->fg_muted);
+        return;
+    }
+
+    Font* f = fonts_preview(a, k);
+    const char* name = g_font_choices[k].name;
+    int y = in.y + 10;
+
+    /* The name in the UI font, with a "mono" tag and the current-font dot. */
+    bool mono = false;
+    if (f) mono = font_measure(f, "iiiiii", 6) == font_measure(f, "MMMMMM", 6);
+    int tag_w = mono ? font_measure(ui, "mono", 4) + 12 : 0;
+    n = themes_fit(ui, name, w - tag_w - (current ? 14 : 0), buf, sizeof buf);
+    font_draw_line(ui, buf, n, x, y + uasc, a->fg_muted);
+    int rx = in.x + in.w - 12;
+    if (current) {
+        SDL_SetRenderDrawColor(r, a->fg_link.r, a->fg_link.g, a->fg_link.b, 255);
+        fill_rrect(r, (SDL_Rect){ rx - 6, y + ulh / 2 - 3, 6, 6 }, 3);
+        rx -= 14;
+    }
+    if (mono) {
+        SDL_Rect chip = { rx - tag_w, y + 1, tag_w, ulh - 2 };
+        SDL_SetRenderDrawColor(r, a->fg_link.r, a->fg_link.g, a->fg_link.b, 40);
+        fill_rrect(r, chip, 4);
+        font_draw_line(ui, "mono", 4, chip.x + 6, y + uasc, a->fg_link);
+    }
+    y += ulh + 8;
+
+    if (!f) {
+        const char* bad = "can't load this file";
+        font_draw_line(ui, bad, strlen(bad), x, y + uasc, a->fg_muted);
+        return;
+    }
+    /* Two sample lines in the face itself. */
+    int fasc = font_ascent(f), flh = font_line_height(f);
+    const char* s1 = "The quick brown fox jumps over the lazy dog";
+    const char* s2 = a->fonts_slot == SET_FONT_MONO
+        ? "if (x != 0) { return a[i] => 0x1F; }"
+        : "AaBbCc 0123456789 ({[ ]}) \xe2\x80\x9cquotes\xe2\x80\x9d";
+    n = themes_fit(f, s1, w, buf, sizeof buf);
+    font_draw_line(f, buf, n, x, y + fasc, a->fg_heading);
+    y += flh + 4;
+    n = themes_fit(f, s2, w, buf, sizeof buf);
+    font_draw_line(f, buf, n, x, y + fasc, a->fg);
+}
+
+static void render_fonts(App* a)
+{
+    if (!a->fonts_active) return;
+    overlay_backdrop(a);
+
+    FontsGeom g; fonts_geom(a, &g);
+    fonts_clamp_scroll(a, &g);
+    overlay_card(a, g.box);
+
+    Font* f = a->font_ide;
+    int lh = font_line_height(f), asc = font_ascent(f);
+    int bx = g.box.x, by = g.box.y, bw = g.box.w, bh = g.box.h;
+
+    int* idx; int style; const char* label;
+    fonts_slot_cfg(a, a->fonts_slot, &idx, &style, &label);
+    font_draw_line(f, label, strlen(label), bx + 20, by + 12 + asc, a->fg_link);
+    char cnt[48];
+    int cn = snprintf(cnt, sizeof cnt, "%d fonts", g_font_choice_count);
+    if (cn > 0)
+        font_draw_line(f, cnt, (size_t)cn,
+                       bx + bw - 20 - font_measure(f, cnt, (size_t)cn),
+                       by + 12 + asc, a->fg_muted);
+
+    SDL_Rect clip = { bx + 4, g.grid_top - 4, bw - 8, g.grid_bot - g.grid_top + 8 };
+    SDL_RenderSetClipRect(a->renderer, &clip);
+    int n = fonts_card_count();
+    for (int k = 0; k < n; ++k) {
+        SDL_Rect rc = fonts_card_rect(a, &g, k);
+        if (rc.y + rc.h < g.grid_top - 4 || rc.y > g.grid_bot + 4) continue;
+        fonts_draw_card(a, k, rc, k == a->fonts_sel, k == a->fonts_hover,
+                        k == a->fonts_orig);
+    }
+    SDL_RenderSetClipRect(a->renderer, NULL);
+
+    int view = g.grid_bot - g.grid_top;
+    if (g.content_h > view && view > 0) {
+        int th = view * view / g.content_h;
+        if (th < 24) th = 24;
+        int ty = g.grid_top + (int)((long long)(view - th) * a->fonts_scroll /
+                                    (g.content_h - view));
+        SDL_SetRenderDrawColor(a->renderer, a->fg_muted.r, a->fg_muted.g,
+                               a->fg_muted.b, 150);
+        fill_rrect(a->renderer, (SDL_Rect){ bx + bw - 9, ty, 4, th }, 2);
+    }
+
+    const char* hint =
+        "Arrows move  \xc2\xb7  Enter or click applies  \xc2\xb7  "
+        "Esc back without changing";
+    font_draw_line(f, hint, strlen(hint), bx + 20,
+                   by + bh - 12 - lh + asc, a->fg_muted);
+}
+
+static void fonts_key(App* a, SDL_Keycode k)
+{
+    int n = fonts_card_count();
+    if (k == SDLK_ESCAPE) { fonts_close(a); return; }
+    if (k == SDLK_RETURN || k == SDLK_KP_ENTER) { fonts_choose(a, a->fonts_sel); return; }
+    FontsGeom g; fonts_geom(a, &g);
+    int page = (g.grid_bot - g.grid_top) / g.pitch;
+    if (page < 1) page = 1;
+    int s = a->fonts_sel;
+    switch (k) {
+        case SDLK_LEFT:     s -= 1;               break;
+        case SDLK_RIGHT:    s += 1;               break;
+        case SDLK_UP:       s -= g.cols;          break;
+        case SDLK_DOWN:     s += g.cols;          break;
+        case SDLK_PAGEUP:   s -= g.cols * page;   break;
+        case SDLK_PAGEDOWN: s += g.cols * page;   break;
+        case SDLK_HOME:     s = 0;                break;
+        case SDLK_END:      s = n - 1;            break;
+        default: return;
+    }
+    if (s < 0) s = (k == SDLK_UP || k == SDLK_PAGEUP) ? a->fonts_sel % g.cols : 0;
+    if (s < 0) s = 0;
+    if (s >= n) s = n - 1;
+    a->fonts_sel = s;
+    fonts_ensure_visible(a);
+}
+
+static void fonts_click(App* a, int x, int y)
+{
+    FontsGeom g; fonts_geom(a, &g);
+    bool inside = x >= g.box.x && x < g.box.x + g.box.w &&
+                  y >= g.box.y && y < g.box.y + g.box.h;
+    if (!inside) { fonts_close(a); return; }
+    int k = fonts_hit(a, x, y);
+    if (k < 0) return;
+    a->fonts_sel = k;
+    fonts_choose(a, k);
+}
+
+static void fonts_wheel(App* a, int dy)
+{
+    FontsGeom g; fonts_geom(a, &g);
+    a->fonts_scroll -= dy * g.pitch / 2;
+    fonts_clamp_scroll(a, &g);
 }
 
 /* ----------------------------- outline (TOC) ---------------------------- */
@@ -16511,6 +17345,7 @@ static bool overlay_floating_active(const App* a)
     return a->switcher_active || a->cmdp_active     || a->plugins_active ||
            a->backlinks_active || a->tags_active    || a->vsearch_active ||
            a->outline_active   || a->tpl_active     || a->picker_active  ||
+           a->themes_active    || a->fonts_active ||
            a->keybind_active   || a->settings_active || a->graph_active  ||
            a->ctx_menu_active  || a->menu_open >= 0  || a->pcfg_active   ||
            a->prompt_active;
@@ -19020,6 +19855,7 @@ static bool any_overlay_active(const App* a)
            a->prompt_active    || a->pcfg_active      ||
            a->switcher_active  || a->cmdp_active      || a->plugins_active  ||
            a->settings_active  || a->keybind_active   || a->picker_active   ||
+           a->themes_active    || a->fonts_active ||
            a->ctx_menu_active  || a->backlinks_active || a->tags_active     ||
            a->tpl_active       || a->outline_active   || a->vsearch_active  ||
            a->graph_active     || a->wc_active        || a->dnd_active;
@@ -19554,6 +20390,8 @@ static void app_render(App* a)
     render_settings(a);
     render_keybind(a);
     render_picker(a);
+    render_themes(a);
+    render_fonts(a);
     render_vsearch(a);
     render_outline(a);
     render_backlinks(a);
@@ -22869,6 +23707,7 @@ static void action_follow_link(App* a) {
 static void action_settings  (App* a) { settings_open(a); }
 static void action_keybindings(App* a) { keybind_open(a); }
 static void action_colors    (App* a) { picker_open(a);  }
+static void action_themes    (App* a) { themes_open(a);  }
 static void action_edit_settings(App* a)
 {
     if (!confirm_discard(a)) return;
@@ -23708,6 +24547,7 @@ static const ActionEntry ACTIONS[] = {
     { "settings",        "App",        action_settings        },
     { "keybindings",     "App",        action_keybindings     },
     { "colors",          "App",        action_colors          },
+    { "themes",          "App",        action_themes          },
     { "edit_settings",   "App",        action_edit_settings   },
     { "associate_md",    "App",        action_associate_md    },
     { "show_about",      "App",        action_about           },
@@ -24097,6 +24937,10 @@ static void app_event(App* a, const SDL_Event* e)
             if (a->picker_active)
                 a->picker_hover =
                     picker_hit_test(a, e->motion.x, e->motion.y, NULL, NULL);
+            if (a->themes_active)
+                a->themes_hover = themes_hit(a, e->motion.x, e->motion.y);
+            if (a->fonts_active)
+                a->fonts_hover = fonts_hit(a, e->motion.x, e->motion.y);
             if (a->vsearch_active)
                 a->vsearch_hover =
                     vsearch_hit_test(a, e->motion.x, e->motion.y);
@@ -24127,6 +24971,7 @@ static void app_event(App* a, const SDL_Event* e)
             if (!a->edit_mode && !a->switcher_active && !a->cmdp_active &&
                 !a->plugins_active && !a->settings_active &&
                 !a->keybind_active && !a->picker_active &&
+                !a->themes_active  && !a->fonts_active &&
                 !a->ctx_menu_active)
             {
                 for (size_t hi = 0; hi < a->hit_count; ++hi) {
@@ -24528,6 +25373,19 @@ static void app_event(App* a, const SDL_Event* e)
                     break;
                 }
             }
+            /* Theme grid: it owns every click while it is up, so nothing
+             * behind it (Settings, menus, tabs, the editor) reacts. */
+            if (a->themes_active) {
+                if (e->button.button == SDL_BUTTON_LEFT)
+                    themes_click(a, e->button.x, e->button.y);
+                break;
+            }
+            /* Font grid: same rule, it owns every click while it is up. */
+            if (a->fonts_active) {
+                if (e->button.button == SDL_BUTTON_LEFT)
+                    fonts_click(a, e->button.x, e->button.y);
+                break;
+            }
             /* Quick switcher (Open dialog): click row → open it; click
              * outside the box → dismiss. */
             if (a->switcher_active && e->button.button == SDL_BUTTON_LEFT) {
@@ -24655,6 +25513,8 @@ static void app_event(App* a, const SDL_Event* e)
                     if (a->vsearch_active)   vsearch_close(a);
                     if (a->outline_active)   outline_close(a);
                     if (a->tpl_active)       tpl_close(a);
+                    if (a->themes_active)    themes_close(a, false);
+                    if (a->fonts_active)     fonts_close(a);
                     if (a->picker_active)    picker_close(a);
                     if (a->keybind_active)   keybind_close(a);
                     if (a->settings_active)  settings_close(a);
@@ -24673,6 +25533,7 @@ static void app_event(App* a, const SDL_Event* e)
                 !a->backlinks_active && !a->tags_active && !a->tpl_active &&
                 !a->outline_active   && !a->vsearch_active &&
                 !a->picker_active    && !a->keybind_active &&
+                !a->themes_active    && !a->fonts_active &&
                 !a->settings_active  && !a->ctx_menu_active &&
                 e->button.y >= title_bar_h(a) && e->button.y < chrome_bar_h(a) &&
                 e->button.x >= a->tab_strip_x0 && e->button.x < a->tab_strip_x1)
@@ -24700,8 +25561,8 @@ static void app_event(App* a, const SDL_Event* e)
                 !a->backlinks_active && !a->tags_active && !a->tpl_active &&
                 !a->outline_active   && !a->vsearch_active &&
                 !a->picker_active    && !a->keybind_active &&
-                !a->settings_active  &&
-                !a->ctx_menu_active)
+                !a->settings_active  && !a->themes_active &&
+                !a->fonts_active     && !a->ctx_menu_active)
             {
                 int btn = chrome_hit_test(a, e->button.x, e->button.y);
                 if (btn != CB_NONE) {
@@ -24972,6 +25833,7 @@ static void app_event(App* a, const SDL_Event* e)
              * click outside to close (auto-save). Skipped while a sub-overlay
              * is layered on top — that overlay owns the click. */
             if (a->settings_active && !a->keybind_active && !a->picker_active &&
+                !a->themes_active && !a->fonts_active &&
                 e->button.button == SDL_BUTTON_LEFT)
             {
                 SettingsGeom sg; settings_geom(a, &sg);
@@ -24988,6 +25850,10 @@ static void app_event(App* a, const SDL_Event* e)
                 if (!inside) { settings_close(a); break; }
                 if (r >= 0) {
                     a->settings_selected = r;
+                    /* The Theme row opens the grid on any click. */
+                    if (r == SET_THEME) { themes_open(a); break; }
+                    if (r == SET_FONT || r == SET_FONT_IDE ||
+                        r == SET_FONT_MONO) { fonts_open(a, r); break; }
                     if (!settings_is_enter_only_row((SettingsRow)r)) {
                         if      (part == 'L') settings_adjust(a, (SettingsRow)r, -1);
                         else if (part == 'R') settings_adjust(a, (SettingsRow)r, +1);
@@ -25313,6 +26179,16 @@ static void app_event(App* a, const SDL_Event* e)
             /* Settings: wheel adjusts the selected row (or row under cursor).
              * Skipped while a sub-overlay (keybind / picker) is layered over
              * settings — the wheel belongs to that overlay, not us. */
+            if (a->themes_active) {
+                themes_wheel(a, e->wheel.y);
+                a->themes_hover = themes_hit(a, mx, my);
+                break;
+            }
+            if (a->fonts_active) {
+                fonts_wheel(a, e->wheel.y);
+                a->fonts_hover = fonts_hit(a, mx, my);
+                break;
+            }
             if (a->settings_active && !a->keybind_active && !a->picker_active) {
                 /* Once the list is taller than the panel the wheel does the
                  * obvious thing and scrolls it — Shift+wheel still adjusts
@@ -25524,6 +26400,8 @@ static void app_event(App* a, const SDL_Event* e)
         }
 
         case SDL_TEXTINPUT:
+            if (a->themes_active) { themes_text(a, e->text.text); break; }
+            if (a->fonts_active)  break;    /* no typing into the font grid */
             if (a->vsearch_active) {
                 size_t in = strlen(e->text.text);
                 if (a->vsearch_qlen + in < sizeof(a->vsearch_query) - 1) {
@@ -26019,6 +26897,11 @@ static void app_event(App* a, const SDL_Event* e)
                 }
             }
 
+            /* Theme grid swallows every key while open (Esc cancels it
+             * and returns to Settings when it came from there). */
+            if (a->themes_active) { themes_key(a, k); break; }
+            if (a->fonts_active)  { fonts_key(a, k);  break; }
+
             /* Color picker overlay swallows nav keys while open. */
             if (a->picker_active) {
                 if (k == SDLK_ESCAPE) { picker_close(a); break; }
@@ -26127,7 +27010,8 @@ static void app_event(App* a, const SDL_Event* e)
             /* Settings overlay swallows nav keys while open. Skipped while
              * a sub-overlay (keybind/picker) is layered — those have
              * their own keypress handlers above this point. */
-            if (a->settings_active && !a->keybind_active && !a->picker_active) {
+            if (a->settings_active && !a->keybind_active && !a->picker_active &&
+                !a->themes_active && !a->fonts_active) {
                 if (k == SDLK_ESCAPE) { settings_close(a); break; }
                 if (k == SDLK_DOWN) {
                     a->settings_selected = (a->settings_selected + 1) % SET_COUNT;
@@ -26162,7 +27046,7 @@ static void app_event(App* a, const SDL_Event* e)
                     if (row == SET_FONT ||
                         row == SET_FONT_IDE ||
                         row == SET_FONT_MONO) {
-                        settings_pick_custom_font(a, row);
+                        fonts_open(a, (int)row);
                     } else {
                         settings_adjust(a, row, +1);
                     }

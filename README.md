@@ -102,6 +102,11 @@ preview rendering, plugin host — without the Electron tax.
   remembered across launches. **Reopen Closed Tab** (Ctrl+Shift+T) brings
   back the last tabs you closed. The sidebar's right-click menu copies a
   file's path, or a link to it (`[[note]]`, `![](images/x.png)`).
+- **Theme and font pickers** — Settings → Theme (or Help → Themes…) shows
+  every theme as a miniature window; type to filter, arrows preview live,
+  Enter keeps, Esc puts the old one back. The IDE / Text / Code font rows
+  open a grid where each font shows itself, with a mono tag and an
+  "Other font file…" card for any `.ttf` / `.otf`.
 - **Paste images** — Ctrl+V with an image on the clipboard (a screenshot,
   "Copy image" in a browser) saves it as `images/<note>-<time>.png` next to
   the note and inserts `![](images/...)` on its own line. Text on the
