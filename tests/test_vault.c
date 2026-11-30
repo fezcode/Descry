@@ -38,8 +38,11 @@ static const char* rel(const Vault* v, size_t i)
     return v->items[i].path + strlen(root) + 1;
 }
 
-int main(void)
+/* argc/argv: vault.h pulls in SDL, and SDL's Windows build flags rename
+ * main to SDL_main(int, char**) and supply the real entry point. */
+int main(int argc, char** argv)
 {
+    (void)argc; (void)argv;
     const char* tmp = getenv("TMPDIR");
     if (!tmp || !*tmp) tmp = getenv("TEMP");
     if (!tmp || !*tmp) tmp = "/tmp";
