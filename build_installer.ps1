@@ -15,7 +15,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$version = "0.94.3"
+$version = "0.95.0"
 $forge   = "D:\Workhammer\Forge\build\forge.exe"
 $project = $PSScriptRoot
 $outDir  = Join-Path $PSScriptRoot "dist"
