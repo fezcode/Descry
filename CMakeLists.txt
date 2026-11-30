@@ -124,6 +124,12 @@ endif()
 if(WIN32)
   # comdlg32: native file dialogs.  wininet: GET remote images in preview.
   target_link_libraries(descry PRIVATE comdlg32 wininet)
+  # Pin the Windows API level for every header, ours and SDL's alike. The
+  # toolchain default used to cover it, but with MSYS2's sdl2-compat headers
+  # something lowers _WIN32_WINNT before <windows.h>, and the Vista+ calls
+  # (GetNamedPipeServerProcessId, SetDefaultDllDirectories, ...) vanish.
+  # 0x0601 = Windows 7, MSYS2's long-standing default.
+  target_compile_definitions(descry PRIVATE _WIN32_WINNT=0x0601 WINVER=0x0601)
   # Embed the multi-size .ico, the manifest and a VERSIONINFO block into the
   # exe. CMake's RC language drives windres on MinGW. The .rc is generated
   # from resources/descry.rc.in so VERSIONINFO tracks DESCRY_VERSION; because
