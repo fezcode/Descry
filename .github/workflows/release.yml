@@ -67,7 +67,10 @@ jobs:
             grep -q 'Contents/Frameworks/libSDL3' smoke.log || { echo "::error::bundled SDL3 was not loaded"; fail=1; }
           fi
           ls "$app/Contents/Resources/plugins/format.lua" >/dev/null || { echo "::error::bundled plugins are missing"; fail=1; }
-          if [ "$alive" -eq 1 ] && ! grep -q 'loaded [1-9][0-9]* plugin' smoke.log; then
+          # The app sends its own messages to its log file, not to stdout.
+          applog="$HOME/Library/Application Support/fezcode/Descry/descry.log"
+          if [ "$alive" -eq 1 ] && ! grep -q 'loaded [1-9][0-9]* plugin' "$applog"; then
+            cat "$applog" || true
             echo "::error::the app did not load its bundled plugins"; fail=1
           fi
           if [ "$alive" -ne 1 ]; then
