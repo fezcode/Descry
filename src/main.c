@@ -50,6 +50,7 @@
 #include "pathsafe.h"
 #include "clipimage.h"
 #include "pdfexport.h"
+#include "dirwatch.h"
 
 #ifdef _WIN32
   /* Hisashi OS Window Layer client — vendored verbatim from
@@ -179,6 +180,9 @@ static void user_kbinds_load_from_cfg(LuaHost* h);
 static void native_menu_install(void);
 static void native_menu_refresh_recents(const App* a);
 static void native_menu_flush(App* a);
+/* The action the last keystroke ran, and when (see native_menu_flush). */
+static void   (*g_mac_key_fn)(App*);
+static uint32_t g_mac_key_ms;
 #endif
 #if defined(_WIN32)
 /* Forward decls: the Hisashi menubar (hoswl) block is built from the same
@@ -6332,73 +6336,57 @@ static uint32_t idle_visual_key(const App* a, uint32_t now)
 
 /* ---------------------------- vault watcher ------------------------------
  * Files added, removed or renamed outside Descry (Explorer, Finder, git, a
- * sync client) show up in the sidebar without a manual refresh.
- *   Windows       a change notification on the vault tree (names only, so
- *                 saving a file's contents does not trigger it), debounced
- *                 so a copy in progress settles first.
- *   macOS/Linux   every folder's mtime, compared once a second: a folder's
- *                 mtime changes exactly when an entry in it is added,
- *                 removed or renamed.
- * The rescan keeps collapsed folders and the selection (app_vault_rescan),
- * and waits while an overlay is open or a mouse button is held. */
+ * sync client) show up in the sidebar without a manual refresh. The OS does
+ * the watching (dirwatch.c: change notifications on Windows, FSEvents on
+ * macOS, inotify on Linux) on a thread that sleeps until something happens;
+ * nothing is polled. Its callback only raises a flag and wakes the main
+ * loop, which rescans once the burst settles -- keeping collapsed folders
+ * and the selection (app_vault_rescan) -- and never while an overlay is
+ * open or a mouse button is held. */
 static struct {
-    char     dir[1024];          /* vault the watch is armed for */
-    bool     pending;            /* a change was seen, rescan due */
-    uint32_t pending_since;
-    uint32_t next_poll;
-#if defined(_WIN32)
-    HANDLE   h;
-#else
-    struct VwDir { char* path; long long mt; }* snap;
-    size_t   nsnap;
-#endif
+    char         dir[1024];      /* vault the watch is armed for */
+    DirWatch*    w;
+    SDL_atomic_t hit;            /* set by the watcher thread */
+    bool         pending;
+    uint32_t     pending_since;
 } g_vw;
+static Uint32 g_vw_event = (Uint32)-1;
 
-#if !defined(_WIN32)
-static long long vw_mtime(const char* p)
+static void vw_on_change(void* ud)       /* watcher thread */
 {
-    struct stat st;
-    if (stat(p, &st) != 0) return -1;
-#if defined(__APPLE__)
-    return (long long)st.st_mtimespec.tv_sec * 1000000000LL + st.st_mtimespec.tv_nsec;
-#else
-    return (long long)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
-#endif
-}
-
-static void vw_snapshot(App* a)
-{
-    for (size_t i = 0; i < g_vw.nsnap; ++i) free(g_vw.snap[i].path);
-    free(g_vw.snap);
-    g_vw.snap = NULL; g_vw.nsnap = 0;
-    size_t cap = 1;
-    for (size_t i = 0; i < a->vault.count; ++i) if (a->vault.items[i].is_dir) cap++;
-    g_vw.snap = calloc(cap, sizeof *g_vw.snap);
-    if (!g_vw.snap) return;
-    g_vw.snap[g_vw.nsnap].path = strdup(a->vault.dir);
-    g_vw.snap[g_vw.nsnap].mt   = vw_mtime(a->vault.dir);
-    g_vw.nsnap++;
-    for (size_t i = 0; i < a->vault.count && g_vw.nsnap < cap; ++i) {
-        if (!a->vault.items[i].is_dir) continue;
-        g_vw.snap[g_vw.nsnap].path = strdup(a->vault.items[i].path);
-        g_vw.snap[g_vw.nsnap].mt   = vw_mtime(a->vault.items[i].path);
-        g_vw.nsnap++;
+    (void)ud;
+    SDL_AtomicSet(&g_vw.hit, 1);
+    if (g_vw_event != (Uint32)-1) {
+        SDL_Event ev;
+        SDL_zero(ev);
+        ev.type = g_vw_event;
+        SDL_PushEvent(&ev);
     }
 }
-#endif
+
+/* Linux watches folder by folder: hand it the vault's current folders. */
+static void vw_sync_dirs(App* a)
+{
+    if (!g_vw.w) return;
+    size_t n = 1;
+    for (size_t i = 0; i < a->vault.count; ++i) if (a->vault.items[i].is_dir) n++;
+    const char** dirs = malloc(n * sizeof *dirs);
+    if (!dirs) return;
+    size_t k = 0;
+    dirs[k++] = a->vault.dir;
+    for (size_t i = 0; i < a->vault.count; ++i)
+        if (a->vault.items[i].is_dir) dirs[k++] = a->vault.items[i].path;
+    dirwatch_set_dirs(g_vw.w, dirs, k);
+    free(dirs);
+}
 
 static void vw_disarm(void)
 {
-#if defined(_WIN32)
-    if (g_vw.h && g_vw.h != INVALID_HANDLE_VALUE) FindCloseChangeNotification(g_vw.h);
-    g_vw.h = NULL;
-#else
-    for (size_t i = 0; i < g_vw.nsnap; ++i) free(g_vw.snap[i].path);
-    free(g_vw.snap);
-    g_vw.snap = NULL; g_vw.nsnap = 0;
-#endif
+    if (g_vw.w) dirwatch_stop(g_vw.w);
+    g_vw.w = NULL;
     g_vw.dir[0] = 0;
     g_vw.pending = false;
+    SDL_AtomicSet(&g_vw.hit, 0);
 }
 
 static void vault_watch_poll(App* a)
@@ -6408,47 +6396,23 @@ static void vault_watch_poll(App* a)
     if (strcmp(g_vw.dir, a->vault.dir) != 0) {          /* (re)arm for this vault */
         vw_disarm();
         snprintf(g_vw.dir, sizeof g_vw.dir, "%s", a->vault.dir);
-#if defined(_WIN32)
-        wchar_t w[1024];
-        if (MultiByteToWideChar(CP_UTF8, 0, a->vault.dir, -1, w, 1024))
-            g_vw.h = FindFirstChangeNotificationW(w, TRUE,
-                         FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME);
-        if (g_vw.h == INVALID_HANDLE_VALUE) g_vw.h = NULL;
-#else
-        vw_snapshot(a);
-#endif
-        g_vw.next_poll = now + 1000;
+        if (g_vw_event == (Uint32)-1) g_vw_event = SDL_RegisterEvents(1);
+        g_vw.w = dirwatch_start(a->vault.dir, vw_on_change, NULL);
+        vw_sync_dirs(a);
         return;
     }
-#if defined(_WIN32)
-    if (g_vw.h && WaitForSingleObject(g_vw.h, 0) == WAIT_OBJECT_0) {
-        /* Re-arm first: a change during the rescan must not be missed. */
-        FindNextChangeNotification(g_vw.h);
+    if (SDL_AtomicSet(&g_vw.hit, 0)) {
         g_vw.pending = true;
-        g_vw.pending_since = now;   /* restart the quiet period */
+        g_vw.pending_since = now;   /* restart the quiet period on every burst */
     }
-    uint32_t settle = 300;
-#else
-    if (!g_vw.pending && now >= g_vw.next_poll) {
-        g_vw.next_poll = now + 1000;
-        for (size_t i = 0; i < g_vw.nsnap; ++i)
-            if (vw_mtime(g_vw.snap[i].path) != g_vw.snap[i].mt) {
-                g_vw.pending = true;
-                g_vw.pending_since = now;
-                break;
-            }
-    }
-    uint32_t settle = 200;
-#endif
-    if (!g_vw.pending || now - g_vw.pending_since < settle) return;
+    /* A copy in progress settles first; the main loop wakes every 50 ms. */
+    if (!g_vw.pending || now - g_vw.pending_since < 250) return;
     /* Not under the user's hands: an open list or a drag holds indices
      * into the vault items a rescan would replace. */
     if (any_overlay_active(a) || (SDL_GetMouseState(NULL, NULL) & SDL_BUTTON_LMASK)) return;
     g_vw.pending = false;
     app_vault_rescan(a);
-#if !defined(_WIN32)
-    vw_snapshot(a);
-#endif
+    vw_sync_dirs(a);
     g_redraw = true;
 }
 
@@ -7229,6 +7193,7 @@ static void app_run_close_animation(App* a)
 
 static void app_shutdown(App* a)
 {
+    vw_disarm();                     /* stop the vault watcher thread */
 #if defined(_WIN32)
     /* Tell Hisashi we're leaving ("bye") before anything visible happens,
      * so its menubar drops our menus in step with the window fading. */
@@ -7509,7 +7474,19 @@ static void render_line(App* a, const MdLine* line, int* y_inout, bool draw)
     static const char BULLET[]  = "\xe2\x80\xa2  ";
     static const char CHK_OPEN[] = "\xe2\x98\x90  ";    /* ☐ */
     static const char CHK_DONE[] = "\xe2\x98\x91  ";    /* ☑ */
-    if (line->kind == LINE_LIST) {
+    if (line->kind == LINE_LIST && line->list_num > 0) {
+        /* Ordered list: the item's own number, right-aligned to where a
+         * bullet's text would start. */
+        char num[16];
+        int nl = snprintf(num, sizeof num, "%d%c", line->list_num,
+                          line->list_delim ? line->list_delim : '.');
+        if (draw && nl > 0) {
+            int nw = font_measure(a->font_body, num, (size_t)nl);
+            int sp = font_measure(a->font_body, " ", 1);
+            font_draw_line(a->font_body, num, (size_t)nl,
+                           x_start - nw - sp, y + font_ascent(base), a->fg_muted);
+        }
+    } else if (line->kind == LINE_LIST) {
         if (draw) font_draw_line(a->font_body, BULLET, sizeof BULLET - 1,
                                  x_start - INDENT_PX, y + font_ascent(base),
                                  a->fg_muted);
@@ -12960,11 +12937,22 @@ static void native_menu_flush(App* a)
 {
     int m = 0, r = 0;
     if (!macos_menu_take_pick(&m, &r)) return;
+    bool from_key = macos_menu_pick_was_key();
     g_redraw = true;
     if (r >= MAC_ROW_RECENT) { submenu_invoke_row(a, r - MAC_ROW_RECENT); return; }
     if (m < 0 || m >= MENU_COUNT) return;
     if (r < 0 || r >= menu_count_static(m)) return;
     void (*fn)(App*) = MENU_TABLES[m][r].fn;
+    /* A menu key equivalent (Cmd+E) can arrive twice: SDL's Cocoa backend
+     * turns the keystroke into a key event -- which the keybinding table
+     * runs -- before AppKit matches it against the menu. For a toggle that
+     * is two flips, so Cmd+E seemed to do nothing while the menu item
+     * worked. If the key path ran this very action a moment ago, it was
+     * the same keystroke: don't run it again. */
+    if (fn && from_key && fn == g_mac_key_fn && SDL_GetTicks() - g_mac_key_ms < 500) {
+        g_mac_key_fn = NULL;
+        return;
+    }
     if (fn) fn(a);
 }
 #endif  /* __APPLE__ */
@@ -25716,6 +25704,11 @@ static void app_event(App* a, const SDL_Event* e)
             if (!aname) aname = default_action_for(keystr);
             if (aname) {
                 ActionFn fn = find_action(aname);
+#if defined(__APPLE__)
+                /* Remembered so the native menu can tell this keystroke
+                 * already ran (see native_menu_flush). */
+                if (fn) { g_mac_key_fn = fn; g_mac_key_ms = SDL_GetTicks(); }
+#endif
                 if (fn) { fn(a); break; }
                 /* Plugin-registered Lua action? */
                 if (lua_host_invoke_action(a->lua, aname) == 0) break;

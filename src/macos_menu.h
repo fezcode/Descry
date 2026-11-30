@@ -59,5 +59,9 @@ void macos_menu_set_recents(const char* const* dirs, int count);
  * 0 otherwise. */
 int macos_menu_take_pick(int* menu, int* row);
 
+/* 1 if the pick just taken was triggered by its key equivalent (Cmd+E)
+ * rather than a click; the keystroke may also have reached SDL. */
+int macos_menu_pick_was_key(void);
+
 #endif  /* __APPLE__ */
 #endif  /* DESCRY_MACOS_MENU_H */

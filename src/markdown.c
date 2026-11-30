@@ -14,6 +14,13 @@ typedef struct {
     int           in_text_block;
     int           skip_text;     /* in image span: skip alt text          */
     const char*   embed_skip_until; /* source end of an ![[embed]] already emitted */
+    int           after_image;   /* current line continues after an image line */
+    /* Ordered lists, by nesting depth (1-based, capped): next number and
+     * delimiter, 0 for an unordered list. */
+    int           ol_next[17];
+    char          ol_delim[17];
+    int           pending_num;   /* number for the item being opened */
+    char          pending_delim;
     unsigned char style_mask;
     /* Pending task-list info from MD_BLOCK_LI; copied into the next emitted
      * line then cleared. */
@@ -102,9 +109,15 @@ static void emit_line(ParseCtx* c, LineKind kind, int indent,
         tmo = c->task_mark_off;
         c->task_pending = 0;
     }
+    int num = 0; char delim = 0;
+    if (kind == LINE_LIST && c->pending_num > 0) {
+        num = c->pending_num; delim = c->pending_delim;
+        c->pending_num = 0;
+    }
     c->doc->lines[c->doc->line_count++] = (MdLine){
         .kind = kind, .indent = indent, .start = start, .len = len,
         .task_mark_off = tmo, .cached_h = -1,
+        .list_num = num, .list_delim = delim,
     };
 }
 
@@ -115,6 +128,15 @@ static void finalize_current_line(ParseCtx* c)
     size_t len   = c->doc->len - start;
     LineKind kind = c->cur_kind;
     int indent    = c->list_depth;
+    /* The rest of a paragraph or list item after an inline image: nothing
+     * at all is no line (an image ending a list item left an empty bullet
+     * behind), and text is a continuation, not a second bullet. */
+    if (c->after_image) {
+        c->after_image = 0;
+        if (len == 0) return;
+        if (kind == LINE_LIST || kind == LINE_LIST_TASK_OPEN || kind == LINE_LIST_TASK_DONE)
+            kind = LINE_NORMAL;
+    }
     if (c->quote_depth > 0 && c->list_depth == 0 && kind == LINE_NORMAL)
         kind = LINE_QUOTE;
     emit_line(c, kind, indent, start, len);
@@ -135,9 +157,29 @@ static int cb_enter_block(MD_BLOCKTYPE t, void* detail, void* ud)
         case MD_BLOCK_DOC: break;
         case MD_BLOCK_QUOTE: c->quote_depth++; break;
         case MD_BLOCK_UL:
-        case MD_BLOCK_OL:    c->list_depth++; break;
+        case MD_BLOCK_OL: {
+            c->list_depth++;
+            int dpt = c->list_depth < 16 ? c->list_depth : 16;
+            if (t == MD_BLOCK_OL && detail) {
+                const MD_BLOCK_OL_DETAIL* od = detail;
+                c->ol_next[dpt]  = od->start > 0 ? (int)od->start : 1;
+                c->ol_delim[dpt] = od->mark_delimiter ? od->mark_delimiter : '.';
+            } else {
+                c->ol_next[dpt] = 0;
+            }
+            break;
+        }
         case MD_BLOCK_LI: {
             MD_BLOCK_LI_DETAIL* d = detail;
+            {
+                int dpt = c->list_depth < 16 ? c->list_depth : 16;
+                if (dpt > 0 && c->ol_next[dpt] > 0) {
+                    c->pending_num   = c->ol_next[dpt]++;
+                    c->pending_delim = c->ol_delim[dpt];
+                } else {
+                    c->pending_num = 0;
+                }
+            }
             if (d && d->is_task) {
                 c->cur_kind = (d->task_mark == 'x' || d->task_mark == 'X')
                               ? LINE_LIST_TASK_DONE : LINE_LIST_TASK_OPEN;
@@ -518,12 +560,26 @@ static int cb_enter_span(MD_SPANTYPE t, void* detail, void* ud)
             /* Re-open a continuation line of the surrounding kind. */
             c->line_start    = c->doc->len;
             c->in_text_block = 1;
+            c->after_image   = 1;
             c->skip_text     = 1;       /* skip the alt text inside the span */
             break;
         }
         default: break;
     }
     return 0;
+}
+
+/* A link target that names a local image file: no URL scheme (a Windows
+ * drive letter is not one), an image extension before any ?query/#frag. */
+static int link_is_local_image(const char* h)
+{
+    if (!h || !*h) return 0;
+    const char* p = h;
+    while ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+           (*p >= '0' && *p <= '9') || *p == '+' || *p == '-' || *p == '.') ++p;
+    if (*p == ':' && p - h > 1) return 0;
+    size_t n = strcspn(h, "?#");
+    return md_has_image_ext(h, n);
 }
 
 static int cb_leave_span(MD_SPANTYPE t, void* detail, void* ud)
@@ -553,6 +609,21 @@ static int cb_leave_span(MD_SPANTYPE t, void* detail, void* ud)
                 };
                 c->link_href    = NULL;
                 c->link_pending = 0;
+                /* `[label](./images/shot.png)` links to a picture rather
+                 * than embedding it (that would be `![...]`), but it is
+                 * plainly meant to be seen: keep the link and show the
+                 * image under it. Local files only -- a web link stays a
+                 * link, and so does anything that isn't an image. */
+                const char* h = c->doc->links[c->doc->link_count - 1].href;
+                if (link_is_local_image(h)) {
+                    if (c->in_text_block) finalize_current_line(c);
+                    size_t s = c->doc->len;
+                    data_append_styled(c->doc, h, strlen(h), 0);
+                    emit_line(c, LINE_IMAGE, c->list_depth, s, c->doc->len - s);
+                    c->line_start    = c->doc->len;
+                    c->in_text_block = 1;
+                    c->after_image   = 1;
+                }
             }
             break;
         case MD_SPAN_IMG:    c->skip_text = 0;               break;
@@ -638,6 +709,7 @@ static int cb_text(MD_TEXTTYPE t, const MD_CHAR* text, MD_SIZE size, void* ud)
             emit_line(c, LINE_IMAGE, c->list_depth, st, c->doc->len - st);
             c->line_start    = c->doc->len;
             c->in_text_block = 1;
+            c->after_image   = 1;
             const char* after = e + 2;
             if (after > end) { c->embed_skip_until = after; return 0; }
             p = after;

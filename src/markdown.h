@@ -64,6 +64,10 @@ typedef struct {
      * preview width. Only meaningful on the FIRST line of a table run; starts
      * at 0 and resets on every re-parse (designated-initializer zero-fill). */
     int      h_scroll;
+    /* First line of an ordered-list item: its number (as written, `3.`),
+     * and the delimiter '.' or ')'. 0 for bullets and continuation lines. */
+    int      list_num;
+    char     list_delim;
 } MdLine;
 
 /* `[[note-name]]` Obsidian-style wiki link found in the text. The full byte

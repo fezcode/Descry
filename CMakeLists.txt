@@ -67,6 +67,7 @@ add_executable(descry
   src/mermaid.c
   src/regex.c
   src/clipimage.c
+  src/dirwatch.c
   src/pathsafe.c
   src/pdfexport.c
   src/reveal.c
@@ -119,7 +120,9 @@ target_link_libraries(descry PRIVATE
 )
 if(APPLE)
   # QuartzCore: CALayer, for the rounded-corner clip in macos_window.m.
-  target_link_libraries(descry PRIVATE "-framework Cocoa" "-framework QuartzCore")
+  # CoreServices: FSEvents, for the vault watcher (dirwatch.c).
+  target_link_libraries(descry PRIVATE "-framework Cocoa" "-framework QuartzCore"
+                        "-framework CoreServices")
 endif()
 if(UNIX AND NOT APPLE)
   # glibc keeps libm separate, and modern ld won't pick it up transitively.

@@ -12,6 +12,7 @@
  * thread: AppKit menu tracking and the SDL loop are both there. */
 static int g_pick_menu = -1;
 static int g_pick_row  = -1;
+static int g_pick_key  = 0;   /* the pick came from a key equivalent */
 
 /* Menu items carry their (menu, row) in the NSMenuItem tag. Recent-vault
  * entries use the row space at MAC_ROW_RECENT and up, which is why the
@@ -28,6 +29,8 @@ static int g_pick_row  = -1;
     NSInteger tag = [(NSMenuItem *)sender tag];
     g_pick_menu = (int)(tag / TAG_STRIDE);
     g_pick_row  = (int)(tag % TAG_STRIDE);
+    NSEvent *ev = [NSApp currentEvent];
+    g_pick_key  = (ev && ev.type == NSEventTypeKeyDown) ? 1 : 0;
 }
 @end
 
@@ -37,6 +40,11 @@ static NSMenuItem        *g_recent_item = nil;
 /* The top-level items we added, so a rebuild removes exactly ours and
  * leaves SDL's application / Window / View menus untouched. */
 static NSMutableArray<NSMenuItem *> *g_ours = nil;
+
+int macos_menu_pick_was_key(void)
+{
+    return g_pick_key;
+}
 
 int macos_menu_take_pick(int *menu, int *row)
 {

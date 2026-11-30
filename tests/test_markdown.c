@@ -188,6 +188,41 @@ static void test_image_embeds(void)
     assert(got[0] == 0);
     md_doc_free(&d);
 
+    /* A plain link to a local picture also shows the picture; the link
+     * itself is kept. Web links and non-images stay links only. */
+    d = parse("4. Issue.\n[The issue #1](./images/ss-2.png)\n");
+    images_of(&d, got, sizeof got);
+    assert(strcmp(got, "./images/ss-2.png") == 0);
+    assert(d.link_count == 1);
+    md_doc_free(&d);
+    /* An image ending a list item leaves no empty bullet behind. */
+    d = parse("- one [pic](a.png)\n- two\n");
+    {
+        int items = 0, empty_items = 0;
+        for (size_t i = 0; i < d.line_count; ++i)
+            if (d.lines[i].kind == LINE_LIST) { items++; if (d.lines[i].len == 0) empty_items++; }
+        assert(items == 2 && empty_items == 0);
+    }
+    md_doc_free(&d);
+    d = parse("[a](https://example.com/x.png) [b](notes/x.md) [c](C:/v/p.JPG?x=1)\n");
+    images_of(&d, got, sizeof got);
+    assert(strcmp(got, "C:/v/p.JPG?x=1") == 0);
+    md_doc_free(&d);
+
+    /* Ordered lists keep their numbers (as written: 1, 2, 4, 5 stays a run
+     * from the start number, as Markdown defines it), bullets get none. */
+    d = parse("1. a\n2. b\n\n- x\n\n3) c\n4) d\n");
+    {
+        int nums[8], n = 0; char delims[8];
+        for (size_t i = 0; i < d.line_count && n < 8; ++i)
+            if (d.lines[i].kind == LINE_LIST) { delims[n] = d.lines[i].list_delim; nums[n++] = d.lines[i].list_num; }
+        assert(n == 5);
+        assert(nums[0] == 1 && nums[1] == 2 && delims[0] == '.');
+        assert(nums[2] == 0);                       /* the bullet */
+        assert(nums[3] == 3 && nums[4] == 4 && delims[3] == ')');
+    }
+    md_doc_free(&d);
+
     assert(md_has_image_ext("x.PNG", 5) && md_has_image_ext("a.jpeg", 6));
     assert(!md_has_image_ext("png", 3) && !md_has_image_ext("note.md", 7));
 }

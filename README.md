@@ -92,6 +92,8 @@ preview rendering, plugin host — without the Electron tax.
 - **Local images, however they are written** — relative to the note,
   `%20`-escaped names, a leading `/` for the vault root, and Obsidian's
   `![[pic.png]]` / `![[pic.png|300]]`, found by name anywhere in the vault.
+  A plain link to a local picture, `[label](./images/shot.png)`, shows the
+  picture under the link.
 - **Path completion** — typing `](` in the editor lists the vault's files as
   paths relative to the note (only images after `![`); Enter inserts one.
 - **Image files** open in a viewer that shows the size and the `![](...)`
@@ -102,7 +104,9 @@ preview rendering, plugin host — without the Electron tax.
   headless mode (Edge ships with Windows). Without one of those, it writes
   the HTML and tells you to print it from a browser.
 - **Live sidebar** — files added, renamed or deleted outside Descry
-  (Explorer, Finder, git, sync clients) show up on their own.
+  (Explorer, Finder, git, sync clients) show up on their own. The OS does
+  the watching (change notifications on Windows, FSEvents on macOS,
+  inotify on Linux), so nothing is polled and an idle Descry stays idle.
 - **Remote images** — `![](https://...)` images (README badges,
   screenshots) are fetched in the background on Windows and cached. Set
   `remote_images = false` in `settings.lua` to never contact a server
