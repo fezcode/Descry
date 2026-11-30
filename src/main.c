@@ -22633,7 +22633,9 @@ static bool buf_line_blank_at(const Buffer* b, size_t s)
 static void action_insert_table(App* a)
 {
     if (a->viewing_image) { app_notify(a, "image files are view-only"); return; }
-    if (!a->edit_mode) { app_notify(a, "switch to edit mode first (Ctrl+E)"); return; }
+    /* From preview (the palette, the menu) it switches to the editor. */
+    if (!a->edit_mode) enter_edit_mode(a);
+    if (!a->edit_mode) return;
     Buffer* b = &a->buf;
     char*  table = NULL;
     bool   converting = buffer_has_selection(b);
