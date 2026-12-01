@@ -14365,6 +14365,41 @@ static void drop_stage_file(App* a, const char* path)
     a->drop_files[a->drop_file_count++] = dup;
 }
 
+/* Absolute, forward-slashed form of `p` (symlinks resolved on POSIX), with
+ * no trailing slash. Falls back to the path as given. */
+static void path_canon(const char* p, char* out, size_t cap)
+{
+#ifdef _WIN32
+    if (!_fullpath(out, p, cap)) snprintf(out, cap, "%s", p);
+#else
+    char buf[4096];   /* >= PATH_MAX on Linux and macOS */
+    if (realpath(p, buf)) snprintf(out, cap, "%s", buf);
+    else                  snprintf(out, cap, "%s", p);
+#endif
+    path_to_forward(out);
+    size_t n = strlen(out);
+    while (n > 1 && out[n - 1] == '/') out[--n] = 0;
+}
+
+/* True when `path` lives inside the open vault folder (any depth). Windows
+ * and macOS volumes are case-insensitive by default, so compare that way
+ * there. */
+static bool path_in_vault(const App* a, const char* path)
+{
+    if (!a->vault.dir || !a->vault.dir[0] || !path || !path[0]) return false;
+    char v[1024], p[1024];
+    path_canon(a->vault.dir, v, sizeof v);
+    path_canon(path, p, sizeof p);
+    size_t vl = strlen(v);
+    if (vl == 0 || strlen(p) <= vl) return false;
+#ifdef __linux__
+    if (strncmp(p, v, vl) != 0) return false;
+#else
+    if (strncasecmp(p, v, vl) != 0) return false;
+#endif
+    return p[vl] == '/' || v[vl - 1] == '/';
+}
+
 static void drop_clear(App* a)
 {
     for (size_t i = 0; i < a->drop_file_count; ++i) free(a->drop_files[i]);
@@ -14385,6 +14420,31 @@ static void drop_flush(App* a)
         return;
     }
 
+    /* Files that are already inside the vault (opened from Finder or
+     * Explorer, or dragged in from the vault folder) just open: there is
+     * nothing to copy. Only files from elsewhere get the prompt. */
+    size_t in_vault = 0;
+    {
+        size_t keep = 0;
+        for (size_t i = 0; i < a->drop_file_count; ++i) {
+            char* src = a->drop_files[i];
+            if (!path_is_dir(src) && path_in_vault(a, src)) {
+                char p[1024];
+                snprintf(p, sizeof p, "%s", src);
+                path_to_forward(p);
+                if (load_note(a, p) == 0) {
+                    in_vault++;
+                    sidebar_reveal_path(a, p);
+                }
+                free(src);
+            } else {
+                a->drop_files[keep++] = src;
+            }
+        }
+        a->drop_file_count = keep;
+        if (keep == 0) return;
+    }
+
     size_t files = 0, dirs = 0;
     const char* only = NULL;
     for (size_t i = 0; i < a->drop_file_count; ++i) {
@@ -14392,6 +14452,7 @@ static void drop_flush(App* a)
         else { files++; only = a->drop_files[i]; }
     }
     if (files == 0) {
+        if (in_vault) { drop_clear(a); return; }
         app_notify(a, dirs ? "drop ignored \xE2\x80\x94 folders aren't supported yet"
                            : "drop ignored");
         drop_clear(a);
