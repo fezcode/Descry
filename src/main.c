@@ -9475,6 +9475,25 @@ static unsigned char* styles_for(size_t n)
     return g_styles_buf;
 }
 
+/* Style flags for `len` bytes at `data`, which may be one wrapped row (or
+ * part of one) of an edit-buffer line. Bold/italic/code state carries across
+ * soft wraps, so when `data` sits inside the edit buffer the walk starts at
+ * the beginning of its logical line and the slice for `data` is returned.
+ * Returns a pointer into the shared styles scratch buffer. */
+static unsigned char* edit_styles(const App* a, const char* data, size_t len)
+{
+    const char* lo = a->buf.data;
+    size_t pre = 0;
+    if (lo && data > lo && data <= lo + a->buf.len) {
+        const char* p = data;
+        while (p > lo && p[-1] != '\n') p--;
+        pre = (size_t)(data - p);
+    }
+    unsigned char* st = styles_for(pre + len);
+    compute_edit_styles(data - pre, pre + len, st);
+    return st + pre;
+}
+
 /* True if `f` is one of the heading fonts (no per-style variants exist for
  * those, so the per-byte walk degenerates to a single measure). */
 static bool is_heading_font(const App* a, Font* f)
@@ -9493,9 +9512,9 @@ static int edit_line_x_at(const App* a, const char* data, size_t len,
     if (is_heading_font(a, base))
         return font_measure(base, data, to_byte);
 
-    unsigned char* st = styles_for(len);
-    if (in_fence) memset(st, ES_CODE, len);
-    else          compute_edit_styles(data, len, st);
+    unsigned char* st;
+    if (in_fence) { st = styles_for(len); memset(st, ES_CODE, len); }
+    else          st = edit_styles(a, data, len);
     int x = 0;
     size_t i = 0;
     while (i < to_byte) {
@@ -9518,9 +9537,9 @@ static int edit_line_draw(const App* a, const char* data, size_t len,
         font_draw_line(base, data, len, x, y_baseline, color);
         return font_measure(base, data, len);
     }
-    unsigned char* st = styles_for(len);
-    if (in_fence) memset(st, ES_CODE, len);
-    else          compute_edit_styles(data, len, st);
+    unsigned char* st;
+    if (in_fence) { st = styles_for(len); memset(st, ES_CODE, len); }
+    else          st = edit_styles(a, data, len);
     int x_start = x;
     size_t i = 0;
     while (i < len) {
@@ -21005,9 +21024,9 @@ static size_t edit_byte_at_x_in_row(const App* a, const char* data, size_t len,
 {
     if (local_x <= 0) return base;
     if (!is_heading_font(a, lf)) {
-        unsigned char* st = styles_for(len);
-        if (in_fence) memset(st, ES_CODE, len);
-        else          compute_edit_styles(data, len, st);
+        unsigned char* st;
+        if (in_fence) { st = styles_for(len); memset(st, ES_CODE, len); }
+        else          st = edit_styles(a, data, len);
         int x = 0;
         size_t i = 0;
         while (i < len) {
