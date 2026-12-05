@@ -3460,6 +3460,60 @@ static int confirm_hit_test(const App* a, int mx, int my)
     return -1;
 }
 
+/* Labels that throw work away. Their buttons are painted red. */
+static bool confirm_label_destructive(const char* lab)
+{
+    static const char* const words[] = {
+        "Discard", "Delete", "Remove", "Overwrite", "Don't save", "Don't Save"
+    };
+    for (size_t i = 0; i < sizeof words / sizeof words[0]; ++i) {
+        size_t n = strlen(words[i]);
+        if (strncmp(lab, words[i], n) == 0) return true;
+    }
+    return false;
+}
+
+/* One confirm-modal button: label centred in a pill. `primary` takes the
+ * accent fill; a destructive label takes red; anything else a neutral fill
+ * that brightens on hover. */
+static void confirm_btn_paint(App* a, SDL_Rect r, const char* lab,
+                              bool primary, bool hover)
+{
+    SDL_Color fill, tc;
+    Uint8 alpha;
+    if (confirm_label_destructive(lab)) {
+        /* Deeper red on light themes, a touch brighter on dark ones, so it
+         * reads as red against either card. */
+        int bl = a->bg.r * 30 + a->bg.g * 59 + a->bg.b * 11;
+        fill  = (bl > 12800) ? (SDL_Color){184, 40, 36, 255}
+                             : (SDL_Color){208, 60, 54, 255};
+        if (hover) {
+            fill.r = (Uint8)(fill.r + (255 - fill.r) / 6);
+            fill.g = (Uint8)(fill.g + 12);
+            fill.b = (Uint8)(fill.b + 10);
+        }
+        alpha = 255;
+        tc    = (SDL_Color){255, 255, 255, 255};
+    } else if (primary) {
+        fill  = a->fg_link;
+        alpha = hover ? 255 : 220;
+        int lum = fill.r * 30 + fill.g * 59 + fill.b * 11;
+        tc = (lum > 12000) ? (SDL_Color){20, 20, 26, 255}
+                           : (SDL_Color){240, 240, 250, 255};
+    } else {
+        fill  = a->bg_sidebar_hover;
+        alpha = hover ? 255 : 180;
+        tc    = a->fg;
+    }
+    SDL_SetRenderDrawColor(a->renderer, fill.r, fill.g, fill.b, alpha);
+    fill_rrect(a->renderer, r, r.h / 2);
+    int sz_y = font_line_height(a->font_ide);
+    int lw = font_measure(a->font_ide, lab, strlen(lab));
+    font_draw_line(a->font_ide, lab, strlen(lab),
+                   r.x + (r.w - lw) / 2,
+                   r.y + (r.h - sz_y) / 2 + font_ascent(a->font_ide), tc);
+}
+
 static void render_confirm_modal(App* a)
 {
     if (!a->confirm_active) return;
@@ -3514,50 +3568,15 @@ static void render_confirm_modal(App* a)
                        ? a->confirm_btn1_label : "Cancel";
     const char* lab2 = a->confirm_btn2_label[0] ? a->confirm_btn2_label : NULL;
 
-    /* Btn0 — neutral fill, hover brightens. Pill-shaped. */
-    if (lab0) {
-        bool hover = (a->confirm_hover == 0);
-        SDL_Rect r = { b0_x, btn_y, w0, btn_h };
-        SDL_SetRenderDrawColor(a->renderer,
-            a->bg_sidebar_hover.r, a->bg_sidebar_hover.g,
-            a->bg_sidebar_hover.b, hover ? 255 : 180);
-        fill_rrect(a->renderer, r, btn_h / 2);
-        int lw = font_measure(a->font_ide, lab0, strlen(lab0));
-        font_draw_line(a->font_ide, lab0, strlen(lab0),
-                       b0_x + (w0 - lw) / 2,
-                       btn_y + (btn_h - sz_y) / 2 + font_ascent(a->font_ide),
-                       a->fg);
-    }
-    /* Btn2 — optional secondary choice, same neutral treatment. */
-    if (lab2) {
-        bool hover = (a->confirm_hover == 2);
-        SDL_Rect r = { b2_x, btn_y, w2, btn_h };
-        SDL_SetRenderDrawColor(a->renderer,
-            a->bg_sidebar_hover.r, a->bg_sidebar_hover.g,
-            a->bg_sidebar_hover.b, hover ? 255 : 180);
-        fill_rrect(a->renderer, r, btn_h / 2);
-        int lw = font_measure(a->font_ide, lab2, strlen(lab2));
-        font_draw_line(a->font_ide, lab2, strlen(lab2),
-                       b2_x + (w2 - lw) / 2,
-                       btn_y + (btn_h - sz_y) / 2 + font_ascent(a->font_ide),
-                       a->fg);
-    }
-    /* Btn1 — default action, accent fill. */
-    {
-        bool hover = (a->confirm_hover == 1);
-        SDL_Rect r = { b1_x, btn_y, w1, btn_h };
-        SDL_SetRenderDrawColor(a->renderer,
-            a->fg_link.r, a->fg_link.g, a->fg_link.b, hover ? 255 : 220);
-        fill_rrect(a->renderer, r, btn_h / 2);
-        int lw = font_measure(a->font_ide, lab1, strlen(lab1));
-        int lum = a->fg_link.r * 30 + a->fg_link.g * 59 + a->fg_link.b * 11;
-        SDL_Color tc = (lum > 12000) ? (SDL_Color){20, 20, 26, 255}
-                                     : (SDL_Color){240, 240, 250, 255};
-        font_draw_line(a->font_ide, lab1, strlen(lab1),
-                       b1_x + (w1 - lw) / 2,
-                       btn_y + (btn_h - sz_y) / 2 + font_ascent(a->font_ide),
-                       tc);
-    }
+    /* Btn0 / Btn2 — neutral fill, hover brightens. Btn1 — default action,
+     * accent fill. A destructive label (Discard, Delete...) is solid red
+     * in any slot, so it can't fade into the card. Pill-shaped. */
+    if (lab0) confirm_btn_paint(a, (SDL_Rect){ b0_x, btn_y, w0, btn_h }, lab0,
+                                false, a->confirm_hover == 0);
+    if (lab2) confirm_btn_paint(a, (SDL_Rect){ b2_x, btn_y, w2, btn_h }, lab2,
+                                false, a->confirm_hover == 2);
+    confirm_btn_paint(a, (SDL_Rect){ b1_x, btn_y, w1, btn_h }, lab1,
+                      true, a->confirm_hover == 1);
 
     /* Hint. A one-button dialog (info_modal: OK only) has nothing to
      * confirm or cancel. */
@@ -24900,7 +24919,10 @@ static void app_event(App* a, const SDL_Event* e)
                 }
             }
             a->tb_btn_hover  = titlebar_button_at(a, e->motion.x, e->motion.y);
-            a->menu_hover    = titlebar_menu_at  (a, e->motion.x, e->motion.y);
+            /* Close is dead while a modal is up, so don't light it red. */
+            if (a->tb_btn_hover == TBB_CLOSE && any_overlay_active(a))
+                a->tb_btn_hover = TBB_NONE;
+            a->menu_hover   = titlebar_menu_at  (a, e->motion.x, e->motion.y);
             a->tb_icon_hover = !ui_blocked &&
                                titlebar_icon_at(a, e->motion.x, e->motion.y);
             a->sidebar_hover = ui_blocked ? -1
@@ -25444,12 +25466,15 @@ static void app_event(App* a, const SDL_Event* e)
                     break;
                 }
             }
-            /* Title-bar window controls: min / max / close. Always
-             * available, even with overlays open. */
+            /* Title-bar window controls. Minimize / maximize always work;
+             * Close does nothing while a modal or popup is open (like a
+             * native window behind a dialog) -- the click is swallowed so
+             * it doesn't dismiss the overlay either. */
             if (e->button.button == SDL_BUTTON_LEFT) {
                 int tbb = titlebar_button_at(a, e->button.x, e->button.y);
                 if (tbb != TBB_NONE) {
-                    titlebar_button_invoke(a, tbb);
+                    if (!(tbb == TBB_CLOSE && any_overlay_active(a)))
+                        titlebar_button_invoke(a, tbb);
                     break;
                 }
             }
