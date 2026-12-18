@@ -82,10 +82,17 @@ preview rendering, plugin host — without the Electron tax.
   lists every loaded file, its actions, an on/off switch, a per-plugin
   **settings** modal (toggles, choices, validated numbers) and a
   hot-reload button.
-- **LaTeX math** — inline `$…$` and display `$$…$$` spans render
-  typographically: Greek letters, operators, `\frac{a}{b}`, roots, and
-  simple super/subscripts become real Unicode glyphs (`$\sum_{i=1}^{n}
-  x_i^2$` → `∑ᵢ₌₁ⁿ xᵢ²`). A typographic pass, not a full TeX engine.
+- **LaTeX math** — inline `$…$` and display `$$…$$` are typeset like
+  Obsidian's MathJax: fractions, roots, sub/superscripts, big operators
+  with limits, `\left…\right` delimiters, matrices, `cases`, `aligned`,
+  accents, `\mathbb`/`\mathcal`/`\text`, colours, and the usual symbol
+  set, in Latin Modern Math (embedded; GUST Font License). A `$$…$$`
+  paragraph is a centred display block; an unknown command shows in red.
+- **Reading view extras** — fenced code is syntax-highlighted (30-odd
+  languages, diff included); footnotes `[^1]` become numbered marks that
+  jump to a footnotes list at the end; raw HTML renders (`<kbd>`, `<sup>`,
+  `<sub>`, `<mark>`, `<u>`, `<details>`/`<summary>`, `<br>`, `<img>`,
+  entities), nested quotes get a bar per level, and `~~strike~~` is drawn.
 - **Graph view** (Ctrl+Shift+M) — a force-directed map of the vault's
   relation graph: one node per note, one per `#tag`, an edge per wiki
   link and per tag mention. Node size scales with degree, the current

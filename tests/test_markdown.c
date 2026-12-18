@@ -357,6 +357,128 @@ static void test_callouts(void)
     md_doc_free(&d);
 }
 
+/* Index of the first line whose text equals `want`, or -1. */
+static long find_line(const MdDoc* d, const char* want)
+{
+    char buf[256];
+    for (size_t i = 0; i < d->line_count; ++i) {
+        line_text(d, i, buf, sizeof buf);
+        if (!strcmp(buf, want)) return (long)i;
+    }
+    return -1;
+}
+
+static void test_inline_html(void)
+{
+    MdDoc d = parse("Press <kbd>Ctrl</kbd>+<kbd>S</kbd>, H<sub>2</sub>O, "
+                    "x<sup>2</sup>, <mark>hi</mark>, <u>u</u> &amp; &copy;\n");
+    char buf[256];
+    line_text(&d, 0, buf, sizeof buf);
+    assert(!strcmp(buf, "Press Ctrl+S, H2O, x2, hi, u & \xc2\xa9"));
+    const char* k = strstr(d.data, "Ctrl");
+    assert(k && (d.style[k - d.data] & STYLE_KBD));
+    const char* o = strstr(d.data, "2O");
+    assert(o && (d.style[o - d.data] & STYLE_SUB) && !(d.style[o - d.data + 1] & STYLE_SUB));
+    const char* h = strstr(d.data, "hi");
+    assert(h && (d.style[h - d.data] & STYLE_HIGHLIGHT));
+    md_doc_free(&d);
+
+    /* Block HTML: text shows, block tags break lines, comments vanish. */
+    d = parse("<p>Raw HTML <strong>para</strong>.</p>\n\n"
+              "<details>\n<summary>Click</summary>\n\nInside.\n\n</details>\n\n"
+              "<!-- hidden -->\n\nafter<br>break\n");
+    assert(find_line(&d, "Raw HTML para.") >= 0);
+    assert(find_line(&d, "\xe2\x96\xbe Click") >= 0);
+    assert(find_line(&d, "Inside.") >= 0);
+    assert(find_line(&d, "after") >= 0 && find_line(&d, "break") >= 0);
+    for (size_t i = 0; i < d.line_count; ++i) {
+        line_text(&d, i, buf, sizeof buf);
+        assert(!strstr(buf, "hidden") && !strchr(buf, '<'));
+    }
+    md_doc_free(&d);
+}
+
+static void test_footnotes(void)
+{
+    MdDoc d = parse("One.[^a] Two.[^long] Again[^a].\n\n"
+                    "[^a]: First note.\n"
+                    "[^long]: Second note.\n\n"
+                    "    Its second paragraph.\n\n"
+                    "Tail.\n");
+    char buf[256];
+    line_text(&d, 0, buf, sizeof buf);
+    assert(!strcmp(buf, "One.1 Two.2 Again1."));
+    const char* m = strchr(d.data, '1');
+    assert(m && (d.style[m - d.data] & STYLE_SUP));
+    assert(find_line(&d, "Tail.") >= 0);
+    assert(d.footnotes_line > 0);
+    long f1 = find_line(&d, "First note.");
+    long f2 = find_line(&d, "Second note.");
+    long f3 = find_line(&d, "Its second paragraph.");
+    assert(f1 > (long)d.footnotes_line - 1 && f2 > f1 && f3 > f2);
+    assert(d.lines[f1].kind == LINE_LIST && d.lines[f1].list_num == 1);
+    assert(d.lines[f2].list_num == 2 && d.lines[f3].indent >= 1);
+    /* The mark links to its footnote. */
+    int found = 0;
+    for (size_t i = 0; i < d.link_count; ++i)
+        if (d.links[i].href && !strcmp(d.links[i].href, "#fn-2")) found = 1;
+    assert(found);
+    md_doc_free(&d);
+
+    /* Callouts reallocate the line array; the footnotes appended after
+     * them must still fit (this once overran the array). */
+    {
+        char big[8192]; size_t n = 0;
+        n += (size_t)snprintf(big + n, sizeof big - n, "Mark[^z].\n\n");
+        for (int i = 0; i < 40; ++i)
+            n += (size_t)snprintf(big + n, sizeof big - n, "> [!note]\n> body %d\n\n", i);
+        snprintf(big + n, sizeof big - n, "[^z]: The note.\n");
+        MdDoc d2 = parse(big);
+        assert(d2.footnotes_line > 0 && find_line(&d2, "The note.") >= 0);
+        md_doc_free(&d2);
+    }
+
+    /* A definition inside a code fence is code, not a footnote. */
+    d = parse("```\n[^x]: not a note\n```\n");
+    assert(d.footnotes_line == 0 && find_line(&d, "[^x]: not a note") >= 0);
+    md_doc_free(&d);
+}
+
+static void test_quotes_and_misc(void)
+{
+    MdDoc d = parse("> outer\n>\n> > inner\n>\n> ### Head\n");
+    assert(d.lines[find_line(&d, "outer")].quote == 1);
+    assert(d.lines[find_line(&d, "inner")].quote == 2);
+    long h = find_line(&d, "Head");
+    assert(h >= 0 && d.lines[h].kind == LINE_H3 && d.lines[h].quote == 1);
+    md_doc_free(&d);
+
+    d = parse("Use `#include` and ~~gone~~.\n");
+    assert(d.tag_count == 0);
+    const char* g = strstr(d.data, "gone");
+    assert(g && (d.style[g - d.data] & STYLE_STRIKE));
+    md_doc_free(&d);
+
+    /* Math keeps its TeX; a lone $$...$$ paragraph is a display block. */
+    d = parse("Inline $a^2 + b$ here.\n\n$$\n\\frac{1}{2}\n$$\n");
+    assert(d.math_count == 2);
+    assert(!d.maths[0].display && !strcmp(d.maths[0].tex, "a^2 + b"));
+    assert(d.maths[1].display && strstr(d.maths[1].tex, "\\frac{1}{2}"));
+    for (size_t i = d.maths[0].start; i < d.maths[0].end; ++i)
+        assert(d.style[i] & STYLE_MATH);
+    int blocks = 0;
+    for (size_t i = 0; i < d.line_count; ++i) blocks += d.lines[i].math_block;
+    assert(blocks == 1);
+    md_doc_free(&d);
+
+    /* Fenced code knows its language and carries highlight classes. */
+    d = parse("```c\nint x = 1; // hi\n```\n");
+    long c = find_line(&d, "int x = 1; // hi");
+    assert(c >= 0 && d.lines[c].code_lang != 0);
+    assert(MD_STYLE_HL(d.style[d.lines[c].start]) != 0);
+    md_doc_free(&d);
+}
+
 int main(void)
 {
     test_image_embeds();
@@ -373,6 +495,9 @@ int main(void)
     test_highlight();
     test_comments();
     test_callouts();
+    test_inline_html();
+    test_footnotes();
+    test_quotes_and_misc();
     printf("test_markdown: all passed\n");
     return 0;
 }

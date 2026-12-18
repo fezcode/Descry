@@ -78,7 +78,23 @@ add_executable(descry
   src/svg_extra.c
   src/tabs.c
   src/vault.c
+  src/mathtex.c
+  src/codehl.c
 )
+
+# The math font (Latin Modern Math, GUST Font License) rides inside the
+# executable, so every package -- installer, portable zip, AppImage, .app --
+# renders $math$ without shipping or locating a separate font file.
+set(MATH_FONT_SRC "${CMAKE_CURRENT_SOURCE_DIR}/resources/fonts/latinmodern-math.otf")
+set(MATH_FONT_C   "${CMAKE_CURRENT_BINARY_DIR}/math_font.c")
+add_custom_command(
+  OUTPUT  "${MATH_FONT_C}"
+  COMMAND ${CMAKE_COMMAND} -DIN=${MATH_FONT_SRC} -DOUT=${MATH_FONT_C}
+          -DSYM=descry_math_font -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake"
+  DEPENDS "${MATH_FONT_SRC}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake"
+  COMMENT "Embedding the math font"
+  VERBATIM)
+target_sources(descry PRIVATE "${MATH_FONT_C}")
 if(APPLE)
   # The native menu bar and the window-corner clip are the only Objective-C
   # in the tree; ARC keeps their Cocoa objects alive without hand-written
@@ -190,7 +206,9 @@ if(DESCRY_TESTS)
   add_executable(test_hoswl tests/test_hoswl.c)
   add_executable(test_icons tests/test_icons.c src/icon_raster.c)
   add_executable(test_reveal tests/test_reveal.c src/reveal.c)
-  add_executable(test_markdown tests/test_markdown.c src/markdown.c)
+  add_executable(test_markdown tests/test_markdown.c src/markdown.c src/codehl.c)
+  add_executable(test_mathtex tests/test_mathtex.c src/mathtex.c)
+  add_executable(test_codehl tests/test_codehl.c src/codehl.c)
   add_executable(test_graph tests/test_graph.c src/graph.c)
   add_executable(test_mermaid tests/test_mermaid.c src/mermaid.c)
   add_executable(test_inputfield tests/test_inputfield.c src/inputfield.c)
@@ -210,6 +228,7 @@ if(DESCRY_TESTS)
                         PkgConfig::FREETYPE PkgConfig::HARFBUZZ m)
   target_link_libraries(test_markdown PRIVATE md4c)
   target_link_libraries(test_graph PRIVATE m)
+  target_link_libraries(test_mathtex PRIVATE m)
   target_link_libraries(test_lua_sandbox PRIVATE lua_static m)
   # Clipboard images: DIB parsing + PNG encoding (pure); PDF: the browser
   # command line. The OS clipboard and the browser itself are not touched.
@@ -217,7 +236,8 @@ if(DESCRY_TESTS)
   target_link_libraries(test_export PRIVATE PkgConfig::LIBPNG)
   foreach(t test_tabs test_hoswl test_icons test_reveal test_markdown test_graph
             test_mermaid test_inputfield test_lua_sandbox test_svg_extra
-            test_scriptorium test_vault test_export test_lineops)
+            test_scriptorium test_vault test_export test_lineops
+            test_mathtex test_codehl)
     target_include_directories(${t} PRIVATE src vendor/nanosvg)
     # The tests are written with assert(); Release adds -DNDEBUG, which would
     # compile every check out and leave a test that passes by doing nothing.
@@ -231,6 +251,8 @@ if(DESCRY_TESTS)
   add_test(NAME icons COMMAND test_icons)
   add_test(NAME reveal COMMAND test_reveal)
   add_test(NAME markdown COMMAND test_markdown)
+  add_test(NAME mathtex COMMAND test_mathtex)
+  add_test(NAME codehl COMMAND test_codehl)
   add_test(NAME graph COMMAND test_graph)
   add_test(NAME mermaid COMMAND test_mermaid)
   add_test(NAME inputfield COMMAND test_inputfield)

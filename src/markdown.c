@@ -1,8 +1,10 @@
 #include "markdown.h"
+#include "codehl.h"
 
 #include <md4c.h>
 
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 
 typedef struct {
@@ -10,6 +12,17 @@ typedef struct {
     LineKind      cur_kind;
     int           list_depth;
     int           quote_depth;
+    int           code_lang;     /* codehl language of the open fence     */
+    /* Raw HTML (blocks and inline tags): which STYLE_* bits tags opened,
+     * whether a tag or comment is still open across text chunks, and the
+     * kind a <hN> temporarily switched the line to. */
+    size_t        math_start;    /* data offset of the open math span     */
+    int           math_display;
+    int           in_html_block;
+    MdStyle       html_bits;
+    int           html_skip;     /* 1 inside <...>, 2 inside <!-- -->     */
+    LineKind      html_kind_saved;
+    int           html_heading;
     size_t        line_start;
     int           in_text_block;
     int           skip_text;     /* in image span: skip alt text          */
@@ -21,7 +34,7 @@ typedef struct {
     char          ol_delim[17];
     int           pending_num;   /* number for the item being opened */
     char          pending_delim;
-    unsigned char style_mask;
+    MdStyle       style_mask;
     /* Pending task-list info from MD_BLOCK_LI; copied into the next emitted
      * line then cleared. */
     size_t        task_mark_off;
@@ -58,7 +71,7 @@ static void buffers_reserve(MdDoc* d, size_t extra)
     size_t nc = d->cap ? d->cap * 2 : 1024;
     while (nc < d->len + extra + 1) nc *= 2;
     d->data    = realloc(d->data,    nc);
-    d->style   = realloc(d->style,   nc);
+    d->style   = realloc(d->style,   nc * sizeof *d->style);
     d->src_map = realloc(d->src_map, nc * sizeof *d->src_map);
     d->cap     = nc;
 }
@@ -67,12 +80,12 @@ static void buffers_reserve(MdDoc* d, size_t extra)
  * per_byte, byte k maps to base+k (verbatim copy of source text); otherwise
  * all bytes map to base (transformed runs like math, or MD_SRC_NONE for
  * synthesized bytes with no source). */
-static void data_emit(MdDoc* d, const char* s, size_t n, unsigned char style,
+static void data_emit(MdDoc* d, const char* s, size_t n, MdStyle style,
                       size_t base, int per_byte)
 {
     buffers_reserve(d, n);
     memcpy(d->data + d->len, s, n);
-    memset(d->style + d->len, style, n);
+    for (size_t k = 0; k < n; ++k) d->style[d->len + k] = style;
     for (size_t k = 0; k < n; ++k)
         d->src_map[d->len + k] =
             (base == MD_SRC_NONE || !per_byte) ? base : base + k;
@@ -84,7 +97,7 @@ static void data_emit(MdDoc* d, const char* s, size_t n, unsigned char style,
 
 /* Synthesized text with no source origin (separators, placeholders). */
 static void data_append_styled(MdDoc* d, const char* s, size_t n,
-                               unsigned char style)
+                               MdStyle style)
 {
     data_emit(d, s, n, style, MD_SRC_NONE, 0);
 }
@@ -118,6 +131,8 @@ static void emit_line(ParseCtx* c, LineKind kind, int indent,
         .kind = kind, .indent = indent, .start = start, .len = len,
         .task_mark_off = tmo, .cached_h = -1,
         .list_num = num, .list_delim = delim,
+        .quote = (unsigned char)(c->quote_depth > 9 ? 9 : c->quote_depth),
+        .code_lang = (unsigned char)(kind == LINE_CODE ? c->code_lang : 0),
     };
 }
 
@@ -140,6 +155,17 @@ static void finalize_current_line(ParseCtx* c)
     if (c->quote_depth > 0 && c->list_depth == 0 && kind == LINE_NORMAL)
         kind = LINE_QUOTE;
     emit_line(c, kind, indent, start, len);
+    /* A paragraph that is a single `$$...$$` and nothing else displays as
+     * a centred block. */
+    MdDoc* d = c->doc;
+    if (d->math_count > 0 && (kind == LINE_NORMAL || kind == LINE_QUOTE ||
+                              kind == LINE_LIST)) {
+        const MdMath* m = &d->maths[d->math_count - 1];
+        int alone = m->display && m->start >= start && m->end <= start + len;
+        for (size_t k = start; alone && k < start + len; ++k)
+            if ((k < m->start || k >= m->end) && d->data[k] != ' ') alone = 0;
+        if (alone) d->lines[d->line_count - 1].math_block = 1;
+    }
     c->line_start = c->doc->len;
 }
 
@@ -227,6 +253,8 @@ static int cb_enter_block(MD_BLOCKTYPE t, void* detail, void* ud)
                 }
             }
             c->cur_kind = is_mermaid ? LINE_MERMAID : LINE_CODE;
+            c->code_lang = (d && d->lang.text)
+                         ? codehl_lang(d->lang.text, d->lang.size) : 0;
             c->in_text_block = 1;
             c->line_start = c->doc->len;
             break;
@@ -256,6 +284,16 @@ static int cb_enter_block(MD_BLOCKTYPE t, void* detail, void* ud)
         case MD_BLOCK_TH:
         case MD_BLOCK_TD:
             /* Cell content arrives via cb_text; nothing to do on enter. */
+            break;
+        case MD_BLOCK_HTML:
+            /* Raw HTML renders like Obsidian's reading view: tags become
+             * styles and line breaks (html_feed), text shows. */
+            if (c->in_text_block && c->doc->len > c->line_start)
+                finalize_current_line(c);
+            c->cur_kind      = (c->quote_depth > 0) ? LINE_QUOTE : LINE_NORMAL;
+            c->in_text_block = 1;
+            c->in_html_block = 1;
+            c->line_start    = c->doc->len;
             break;
         default: break;
     }
@@ -321,220 +359,49 @@ static int cb_leave_block(MD_BLOCKTYPE t, void* detail, void* ud)
             /* Append a tab so the renderer can split the row into cells. */
             data_append_styled(c->doc, "\t", 1, 0);
             break;
+        case MD_BLOCK_HTML:
+            if (c->doc->len > c->line_start) finalize_current_line(c);
+            c->in_text_block = 0;
+            c->in_html_block = 0;
+            /* Tags left open (a <b> never closed) end with their block. */
+            c->style_mask &= (MdStyle)~c->html_bits;
+            c->html_bits    = 0;
+            c->html_skip    = 0;
+            c->html_heading = 0;
+            if (c->quote_depth == 0 && c->list_depth == 0) emit_blank(c);
+            break;
         default: break;
     }
     return 0;
 }
 
-/* ---- LaTeX-math prettifier --------------------------------------------
- * `$…$` / `$$…$$` spans (MD_FLAG_LATEXMATHSPANS) are rendered, not shown raw.
- * This is deliberately a *typographic* pass, not a TeX engine: it swaps common
- * `\command` tokens for their Unicode glyphs and lifts simple `^`/`_` operands
- * into Unicode super/subscripts. Anything it can't map degrades to plain text
- * (minus the backslash / braces). Glyphs are UTF-8 literals (this file, like
- * the rest of the tree, is UTF-8). */
+/* ---- math spans ----------------------------------------------------------
+ * `$...$` / `$$...$$` (MD_FLAG_LATEXMATHSPANS) keep their TeX in data, styled
+ * STYLE_MATH, and are listed in doc->maths; the renderer typesets them
+ * (mathtex.c). */
 
-static int math_superscript(char ch, char out[4])
+static void math_span_open(ParseCtx* c, int display)
 {
-    const char* r = NULL;
-    switch (ch) {
-        case '0': r = "⁰"; break; case '1': r = "¹"; break;
-        case '2': r = "²"; break; case '3': r = "³"; break;
-        case '4': r = "⁴"; break; case '5': r = "⁵"; break;
-        case '6': r = "⁶"; break; case '7': r = "⁷"; break;
-        case '8': r = "⁸"; break; case '9': r = "⁹"; break;
-        case '+': r = "⁺"; break; case '-': r = "⁻"; break;
-        case '=': r = "⁼"; break; case '(': r = "⁽"; break;
-        case ')': r = "⁾"; break; case 'n': r = "ⁿ"; break;
-        case 'i': r = "ⁱ"; break;
-        default: return 0;
-    }
-    size_t l = strlen(r); memcpy(out, r, l); return (int)l;
+    c->math_start   = c->doc->len;
+    c->math_display = display;
 }
 
-static int math_subscript(char ch, char out[4])
+static void math_span_close(ParseCtx* c)
 {
-    const char* r = NULL;
-    switch (ch) {
-        case '0': r = "₀"; break; case '1': r = "₁"; break;
-        case '2': r = "₂"; break; case '3': r = "₃"; break;
-        case '4': r = "₄"; break; case '5': r = "₅"; break;
-        case '6': r = "₆"; break; case '7': r = "₇"; break;
-        case '8': r = "₈"; break; case '9': r = "₉"; break;
-        case '+': r = "₊"; break; case '-': r = "₋"; break;
-        case '=': r = "₌"; break; case '(': r = "₍"; break;
-        case ')': r = "₎"; break;
-        case 'a': r = "ₐ"; break; case 'e': r = "ₑ"; break;
-        case 'o': r = "ₒ"; break; case 'x': r = "ₓ"; break;
-        case 'h': r = "ₕ"; break; case 'k': r = "ₖ"; break;
-        case 'l': r = "ₗ"; break; case 'm': r = "ₘ"; break;
-        case 'n': r = "ₙ"; break; case 'p': r = "ₚ"; break;
-        case 's': r = "ₛ"; break; case 't': r = "ₜ"; break;
-        case 'i': r = "ᵢ"; break; case 'j': r = "ⱼ"; break;
-        default: return 0;
+    MdDoc* d = c->doc;
+    size_t s = c->math_start, e = d->len;
+    if (e <= s) return;
+    if (d->math_count >= d->math_cap) {
+        size_t nc = d->math_cap ? d->math_cap * 2 : 8;
+        MdMath* nv = realloc(d->maths, nc * sizeof *nv);
+        if (!nv) return;
+        d->maths = nv; d->math_cap = nc;
     }
-    size_t l = strlen(r); memcpy(out, r, l); return (int)l;
-}
-
-/* Map a `\name` control word to a Unicode glyph. Returns "" for tokens we
- * recognize but intentionally drop (grouping/sizing), or NULL if unknown. */
-static const char* math_symbol(const char* name, size_t len)
-{
-    static const struct { const char* k; const char* v; } T[] = {
-        {"alpha","α"},{"beta","β"},{"gamma","γ"},{"delta","δ"},
-        {"epsilon","ε"},{"varepsilon","ε"},{"zeta","ζ"},{"eta","η"},
-        {"theta","θ"},{"iota","ι"},{"kappa","κ"},{"lambda","λ"},
-        {"mu","μ"},{"nu","ν"},{"xi","ξ"},{"pi","π"},{"rho","ρ"},
-        {"sigma","σ"},{"tau","τ"},{"phi","φ"},{"varphi","ϕ"},
-        {"chi","χ"},{"psi","ψ"},{"omega","ω"},
-        {"Gamma","Γ"},{"Delta","Δ"},{"Theta","Θ"},{"Lambda","Λ"},
-        {"Xi","Ξ"},{"Pi","Π"},{"Sigma","Σ"},{"Phi","Φ"},
-        {"Psi","Ψ"},{"Omega","Ω"},
-        {"times","×"},{"div","÷"},{"cdot","·"},{"pm","±"},
-        {"mp","∓"},{"ast","∗"},{"star","⋆"},{"circ","∘"},
-        {"leq","≤"},{"le","≤"},{"geq","≥"},{"ge","≥"},
-        {"neq","≠"},{"ne","≠"},{"approx","≈"},{"equiv","≡"},
-        {"sim","∼"},{"simeq","≃"},{"cong","≅"},{"propto","∝"},
-        {"infty","∞"},{"partial","∂"},{"nabla","∇"},
-        {"forall","∀"},{"exists","∃"},{"neg","¬"},
-        {"in","∈"},{"notin","∉"},{"ni","∋"},
-        {"subset","⊂"},{"supset","⊃"},{"subseteq","⊆"},
-        {"supseteq","⊇"},{"cup","∪"},{"cap","∩"},
-        {"emptyset","∅"},{"varnothing","∅"},
-        {"rightarrow","→"},{"to","→"},{"leftarrow","←"},
-        {"gets","←"},{"Rightarrow","⇒"},{"Leftarrow","⇐"},
-        {"leftrightarrow","↔"},{"Leftrightarrow","⇔"},{"mapsto","↦"},
-        {"sum","∑"},{"prod","∏"},{"int","∫"},{"oint","∮"},
-        {"sqrt","√"},{"angle","∠"},{"perp","⊥"},{"parallel","∥"},
-        {"langle","⟨"},{"rangle","⟩"},{"lfloor","⌊"},{"rfloor","⌋"},
-        {"lceil","⌈"},{"rceil","⌉"},
-        {"cdots","⋯"},{"ldots","…"},{"dots","…"},{"vdots","⋮"},
-        {"prime","′"},{"oplus","⊕"},{"otimes","⊗"},{"odot","⊙"},
-        {"wedge","∧"},{"vee","∨"},{"land","∧"},{"lor","∨"},
-        {"hbar","ℏ"},{"ell","ℓ"},{"Re","ℜ"},{"Im","ℑ"},
-        {"aleph","ℵ"},{"degree","°"},{"deg","°"},
-        /* recognized-but-dropped: sizing / grouping / fonts */
-        {"left",""},{"right",""},{"big",""},{"Big",""},{"bigg",""},{"Bigg",""},
-        {"displaystyle",""},{"limits",""},{"mathrm",""},{"mathbf",""},
-        {"mathbb",""},{"mathcal",""},{"text",""},{"quad"," "},{"qquad","  "},
-    };
-    for (size_t i = 0; i < sizeof T / sizeof T[0]; ++i)
-        if (strlen(T[i].k) == len && memcmp(T[i].k, name, len) == 0)
-            return T[i].v;
-    return NULL;
-}
-
-/* Read a `{...}` group starting at s[i]=='{'. On success sets inner + inner_n
- * to the contents (braces stripped, nesting balanced) and returns the index
- * just past the closing brace. Returns i unchanged if s[i] isn't '{'. */
-static size_t math_group(const char* s, size_t n, size_t i,
-                         const char** inner, size_t* inner_n)
-{
-    if (i >= n || s[i] != '{') return i;
-    size_t k = i + 1;
-    int depth = 1;
-    while (k < n && depth) {
-        if (s[k] == '{') depth++;
-        else if (s[k] == '}') { depth--; if (!depth) break; }
-        k++;
-    }
-    *inner = s + i + 1;
-    *inner_n = k - (i + 1);
-    return (k < n) ? k + 1 : k;     /* past the '}' */
-}
-
-/* append_math recurses (into \frac groups and super/subscript operands); the
- * name is in scope within its own body, so no separate forward decl needed. */
-static void append_math(MdDoc* d, const char* s, size_t n, unsigned char style)
-{
-    size_t i = 0;
-    while (i < n) {
-        char ch = s[i];
-        if (ch == '\\') {
-            size_t j = i + 1;
-            while (j < n && ((s[j] >= 'a' && s[j] <= 'z') ||
-                             (s[j] >= 'A' && s[j] <= 'Z'))) j++;
-            size_t clen = j - (i + 1);
-            if (clen == 0) {
-                /* backslash + non-letter: \{ \} \_ \% … emit the char escaped;
-                 * \, \; \: \space → thin space; other control symbols dropped. */
-                if (j < n) {
-                    char nx = s[j];
-                    if (nx=='{'||nx=='}'||nx=='_'||nx=='%'||nx=='$'||
-                        nx=='&'||nx=='#')
-                        data_append_styled(d, &nx, 1, style);
-                    else if (nx==','||nx==';'||nx==':'||nx==' ')
-                        data_append_styled(d, " ", 1, style);
-                    j++;
-                }
-                i = j;
-                continue;
-            }
-            /* \frac{A}{B} → A⁄B (recurse so commands inside A/B expand too). */
-            if (clen == 4 && memcmp(s + i + 1, "frac", 4) == 0) {
-                size_t k = j;
-                while (k < n && s[k] == ' ') k++;
-                const char *na = NULL, *nb = NULL; size_t la = 0, lb = 0;
-                size_t after_a = math_group(s, n, k, &na, &la);
-                if (after_a != k) {
-                    size_t m = after_a;
-                    while (m < n && s[m] == ' ') m++;
-                    size_t after_b = math_group(s, n, m, &nb, &lb);
-                    if (after_b != m) {
-                        append_math(d, na, la, style);
-                        data_append_styled(d, "\xe2\x81\x84", 3, style); /* ⁄ */
-                        append_math(d, nb, lb, style);
-                        i = after_b;
-                        continue;
-                    }
-                }
-                /* malformed \frac: fall through to literal-name handling */
-            }
-            const char* sym = math_symbol(s + i + 1, clen);
-            if (sym) {
-                if (*sym) data_append_styled(d, sym, strlen(sym), style);
-            } else {
-                data_append_styled(d, s + i + 1, clen, style);  /* unknown name */
-            }
-            i = j;
-            continue;
-        }
-        if (ch == '^' || ch == '_') {
-            int sup = (ch == '^');
-            size_t j = i + 1;
-            const char* op = NULL; size_t opn = 0;
-            char single = 0;
-            if (j < n && s[j] == '{') {
-                j = math_group(s, n, j, &op, &opn);
-            } else if (j < n) {
-                single = s[j]; op = &single; opn = 1; j++;
-            }
-            /* Try to lift the operand into Unicode super/subscripts. Works only
-             * when every char maps (digits, +-=(), a few letters). */
-            int ok = opn > 0;
-            char buf[96]; size_t bn = 0;
-            for (size_t t = 0; t < opn && ok; ++t) {
-                char u[4];
-                int ul = sup ? math_superscript(op[t], u)
-                             : math_subscript(op[t], u);
-                if (ul == 0 || bn + (size_t)ul > sizeof buf) { ok = 0; break; }
-                memcpy(buf + bn, u, ul); bn += ul;
-            }
-            if (ok) {
-                data_append_styled(d, buf, bn, style);
-            } else {
-                /* Fall back to a caret + the prettified operand (so e.g.
-                 * `^{\infty}` → `^∞`, `^{i\pi}` → `^iπ`). */
-                data_append_styled(d, sup ? "^" : "_", 1, style);
-                if (opn) append_math(d, op, opn, style);
-            }
-            i = j;
-            continue;
-        }
-        if (ch == '{' || ch == '}') { i++; continue; }   /* drop grouping */
-        data_append_styled(d, &s[i], 1, style);
-        i++;
-    }
+    char* tex = malloc(e - s + 1);
+    if (!tex) return;
+    memcpy(tex, d->data + s, e - s);
+    tex[e - s] = 0;
+    d->maths[d->math_count++] = (MdMath){ s, e, tex, c->math_display };
 }
 
 static int cb_enter_span(MD_SPANTYPE t, void* detail, void* ud)
@@ -546,7 +413,10 @@ static int cb_enter_span(MD_SPANTYPE t, void* detail, void* ud)
         case MD_SPAN_CODE:   c->style_mask |= STYLE_CODE;   break;
         case MD_SPAN_DEL:    c->style_mask |= STYLE_STRIKE; break;
         case MD_SPAN_LATEXMATH:
-        case MD_SPAN_LATEXMATH_DISPLAY: c->style_mask |= STYLE_MATH; break;
+        case MD_SPAN_LATEXMATH_DISPLAY:
+            c->style_mask |= STYLE_MATH;
+            math_span_open(c, t == MD_SPAN_LATEXMATH_DISPLAY);
+            break;
         case MD_SPAN_A: {
             c->style_mask |= STYLE_LINK;
             MD_SPAN_A_DETAIL* d = detail;
@@ -604,7 +474,10 @@ static int cb_leave_span(MD_SPANTYPE t, void* detail, void* ud)
         case MD_SPAN_CODE:   c->style_mask &= ~STYLE_CODE;   break;
         case MD_SPAN_DEL:    c->style_mask &= ~STYLE_STRIKE; break;
         case MD_SPAN_LATEXMATH:
-        case MD_SPAN_LATEXMATH_DISPLAY: c->style_mask &= ~STYLE_MATH; break;
+        case MD_SPAN_LATEXMATH_DISPLAY:
+            c->style_mask &= (MdStyle)~STYLE_MATH;
+            math_span_close(c);
+            break;
         case MD_SPAN_A:
             c->style_mask &= ~STYLE_LINK;
             if (c->link_pending) {
@@ -663,6 +536,300 @@ int md_has_image_ext(const char* name, size_t n)
     return 0;
 }
 
+/* ASCII case-insensitive strncmp (no locale). */
+static int strncasecmp_ascii(const char* a, const char* b, size_t n)
+{
+    for (size_t i = 0; i < n; ++i) {
+        char x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z') x = (char)(x - 'A' + 'a');
+        if (y >= 'A' && y <= 'Z') y = (char)(y - 'A' + 'a');
+        if (x != y) return (unsigned char)x - (unsigned char)y;
+        if (!x) return 0;
+    }
+    return 0;
+}
+
+/* ---- raw HTML ------------------------------------------------------------
+ * Obsidian's reading view renders the HTML people put in notes. We do the
+ * common part: inline tags become styles (<b> <i> <s> <u> <mark> <code>
+ * <kbd> <sup> <sub>), block tags become line breaks (<p> <div> <br> <li>
+ * <details> <summary> <hN> ...), <hr> a rule, <img src> an image, and
+ * comments vanish. Everything else (<span>, <font>, attributes) drops its
+ * tags and keeps its text. md4c hands HTML over in chunks (a block arrives
+ * line by line), so an unfinished tag or comment carries over in html_skip. */
+
+/* Decode one HTML entity at s[0..n) (s[0] == '&') into out; returns the
+ * bytes written (0 when it isn't one we know) and the entity length. */
+static size_t html_entity(const char* s, size_t n, char out[8], size_t* used)
+{
+    static const struct { const char* name; const char* utf8; } E[] = {
+        {"amp","&"},{"lt","<"},{"gt",">"},{"quot","\""},{"apos","'"},
+        {"nbsp","\xc2\xa0"},{"copy","\xc2\xa9"},{"reg","\xc2\xae"},
+        {"trade","\xe2\x84\xa2"},{"hellip","\xe2\x80\xa6"},{"mdash","\xe2\x80\x94"},
+        {"ndash","\xe2\x80\x93"},{"larr","\xe2\x86\x90"},{"rarr","\xe2\x86\x92"},
+        {"uarr","\xe2\x86\x91"},{"darr","\xe2\x86\x93"},{"times","\xc3\x97"},
+        {"divide","\xc3\xb7"},{"deg","\xc2\xb0"},{"middot","\xc2\xb7"},
+        {"bull","\xe2\x80\xa2"},{"laquo","\xc2\xab"},{"raquo","\xc2\xbb"},
+        {"ldquo","\xe2\x80\x9c"},{"rdquo","\xe2\x80\x9d"},{"lsquo","\xe2\x80\x98"},
+        {"rsquo","\xe2\x80\x99"},{"euro","\xe2\x82\xac"},{"pound","\xc2\xa3"},
+        {"yen","\xc2\xa5"},{"sect","\xc2\xa7"},{"para","\xc2\xb6"},
+        {"plusmn","\xc2\xb1"},{"check","\xe2\x9c\x93"},{"hearts","\xe2\x99\xa5"},
+    };
+    size_t e = 1;
+    while (e < n && e < 32 && s[e] != ';' && s[e] != ' ' && s[e] != '&' && s[e] != '<') e++;
+    if (e >= n || s[e] != ';' || e < 2) return 0;
+    *used = e + 1;
+    if (s[1] == '#') {                          /* &#123; / &#x1F600; */
+        unsigned long cp = 0;
+        size_t k = 2;
+        int hex = k < e && (s[k] == 'x' || s[k] == 'X');
+        if (hex) k++;
+        if (k >= e) return 0;
+        for (; k < e; ++k) {
+            char ch = s[k];
+            int v = ch >= '0' && ch <= '9' ? ch - '0'
+                  : hex && ch >= 'a' && ch <= 'f' ? ch - 'a' + 10
+                  : hex && ch >= 'A' && ch <= 'F' ? ch - 'A' + 10 : -1;
+            if (v < 0) return 0;
+            cp = cp * (hex ? 16 : 10) + (unsigned long)v;
+            if (cp > 0x10FFFF) return 0;
+        }
+        if (cp == 0 || (cp >= 0xD800 && cp <= 0xDFFF)) return 0;
+        if (cp < 0x80) { out[0] = (char)cp; return 1; }
+        if (cp < 0x800) {
+            out[0] = (char)(0xC0 | (cp >> 6));
+            out[1] = (char)(0x80 | (cp & 0x3F));
+            return 2;
+        }
+        if (cp < 0x10000) {
+            out[0] = (char)(0xE0 | (cp >> 12));
+            out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[2] = (char)(0x80 | (cp & 0x3F));
+            return 3;
+        }
+        out[0] = (char)(0xF0 | (cp >> 18));
+        out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[3] = (char)(0x80 | (cp & 0x3F));
+        return 4;
+    }
+    for (size_t i = 0; i < sizeof E / sizeof E[0]; ++i) {
+        size_t l = strlen(E[i].name);
+        if (l == e - 1 && !memcmp(s + 1, E[i].name, l)) {
+            size_t ol = strlen(E[i].utf8);
+            memcpy(out, E[i].utf8, ol);
+            return ol;
+        }
+    }
+    return 0;
+}
+
+/* Emit text with its entities decoded; per-byte source mapping where the
+ * bytes are copied verbatim. `collapse` turns newlines/tabs into spaces
+ * (HTML whitespace), as inside an HTML block. */
+static void html_text(ParseCtx* c, const char* p, size_t n, int collapse)
+{
+    size_t i = 0, run = 0;
+    while (i < n) {
+        char ch = p[i];
+        if (ch == '&' || (collapse && (ch == '\n' || ch == '\r' || ch == '\t'))) {
+            if (i > run) data_emit(c->doc, p + run, i - run, c->style_mask,
+                                   ctx_src_off(c, p + run), 1);
+            if (ch == '&') {
+                char out[8]; size_t used = 0;
+                size_t ol = html_entity(p + i, n - i, out, &used);
+                if (ol) {
+                    data_emit(c->doc, out, ol, c->style_mask, ctx_src_off(c, p + i), 0);
+                    i += used;
+                } else {
+                    data_emit(c->doc, "&", 1, c->style_mask, ctx_src_off(c, p + i), 1);
+                    i++;
+                }
+            } else {
+                /* Collapse a whitespace run to one space, none at a line start. */
+                size_t len = c->doc->len;
+                if (len > c->line_start && c->doc->data[len - 1] != ' ')
+                    data_emit(c->doc, " ", 1, c->style_mask, ctx_src_off(c, p + i), 0);
+                i++;
+            }
+            run = i;
+            continue;
+        }
+        i++;
+    }
+    if (n > run) data_emit(c->doc, p + run, n - run, c->style_mask,
+                           ctx_src_off(c, p + run), 1);
+}
+
+/* End the line in flight (if it has text) and start a new one. */
+static void html_break(ParseCtx* c)
+{
+    if (!c->in_text_block) return;
+    /* A trailing space from collapsed whitespace isn't text. */
+    while (c->doc->len > c->line_start && c->doc->data[c->doc->len - 1] == ' ') {
+        c->doc->len--;
+        c->doc->data[c->doc->len] = 0;
+    }
+    if (c->doc->len > c->line_start) finalize_current_line(c);
+    c->line_start = c->doc->len;
+}
+
+/* Value of attribute `name` inside tag text t[0..n), into out. */
+static int html_attr(const char* t, size_t n, const char* name, char* out, size_t cap)
+{
+    size_t nl = strlen(name);
+    for (size_t i = 0; i + nl < n; ++i) {
+        if ((i == 0 || t[i - 1] == ' ' || t[i - 1] == '\t' || t[i - 1] == '\n') &&
+            !strncasecmp_ascii(t + i, name, nl))
+        {
+            size_t k = i + nl;
+            while (k < n && t[k] == ' ') k++;
+            if (k >= n || t[k] != '=') continue;
+            k++;
+            while (k < n && t[k] == ' ') k++;
+            char q = (k < n && (t[k] == '"' || t[k] == '\'')) ? t[k++] : 0;
+            size_t v = k;
+            while (k < n && (q ? t[k] != q : (t[k] != ' ' && t[k] != '>' && t[k] != '/'))) k++;
+            size_t vl = k - v;
+            if (vl >= cap) vl = cap - 1;
+            memcpy(out, t + v, vl);
+            out[vl] = 0;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Act on one tag; t[0..n) is the text between '<' and '>'. */
+static void html_tag(ParseCtx* c, const char* t, size_t n)
+{
+    int close = n > 0 && t[0] == '/';
+    size_t i = close ? 1 : 0;
+    char name[16];
+    size_t k = 0;
+    while (i < n && k + 1 < sizeof name &&
+           ((t[i] >= 'a' && t[i] <= 'z') || (t[i] >= 'A' && t[i] <= 'Z') ||
+            (t[i] >= '0' && t[i] <= '9'))) {
+        char ch = t[i++];
+        name[k++] = (ch >= 'A' && ch <= 'Z') ? (char)(ch - 'A' + 'a') : ch;
+    }
+    name[k] = 0;
+    if (!k) return;
+
+    static const struct { const char* tag; MdStyle st; } INLINE[] = {
+        {"b",STYLE_BOLD},{"strong",STYLE_BOLD},{"i",STYLE_ITALIC},{"em",STYLE_ITALIC},
+        {"cite",STYLE_ITALIC},{"var",STYLE_ITALIC},{"dfn",STYLE_ITALIC},
+        {"s",STYLE_STRIKE},{"del",STYLE_STRIKE},{"strike",STYLE_STRIKE},
+        {"u",STYLE_UNDER},{"ins",STYLE_UNDER},{"mark",STYLE_HIGHLIGHT},
+        {"code",STYLE_CODE},{"tt",STYLE_CODE},{"samp",STYLE_CODE},
+        {"kbd",STYLE_KBD},{"sup",STYLE_SUP},{"sub",STYLE_SUB},
+    };
+    for (size_t j = 0; j < sizeof INLINE / sizeof INLINE[0]; ++j) {
+        if (strcmp(name, INLINE[j].tag)) continue;
+        if (close) { c->style_mask &= (MdStyle)~INLINE[j].st; }
+        else       { c->style_mask |= INLINE[j].st; c->html_bits |= INLINE[j].st; }
+        return;
+    }
+    if (!strcmp(name, "br")) { html_break(c); return; }
+    if (!strcmp(name, "hr")) {
+        html_break(c);
+        emit_line(c, LINE_HR, 0, c->doc->len, 0);
+        c->line_start = c->doc->len;
+        return;
+    }
+    if (!strcmp(name, "img") && !close) {
+        char src[1024];
+        if (!html_attr(t, n, "src", src, sizeof src) || !src[0]) return;
+        html_break(c);
+        size_t st = c->doc->len;
+        data_append_styled(c->doc, src, strlen(src), 0);
+        emit_line(c, LINE_IMAGE, c->list_depth, st, c->doc->len - st);
+        c->line_start = c->doc->len;
+        return;
+    }
+    if (name[0] == 'h' && name[1] >= '1' && name[1] <= '6' && !name[2]) {
+        html_break(c);
+        if (!close) {
+            c->html_kind_saved = c->cur_kind;
+            c->cur_kind = (LineKind)(LINE_H1 + (name[1] - '1'));
+            c->html_heading = 1;
+        } else if (c->html_heading) {
+            c->cur_kind = c->html_kind_saved;
+            c->html_heading = 0;
+        }
+        return;
+    }
+    /* <summary> reads as the bold title of a (here always open) <details>. */
+    if (!strcmp(name, "summary")) {
+        html_break(c);
+        if (!close) {
+            data_append_styled(c->doc, "\xe2\x96\xbe ", 4, STYLE_BOLD);   /* ▾ */
+            c->style_mask |= STYLE_BOLD;
+            c->html_bits  |= STYLE_BOLD;
+        } else {
+            c->style_mask &= (MdStyle)~STYLE_BOLD;
+        }
+        return;
+    }
+    static const char* const BLOCK[] = {
+        "p","div","details","li","ul","ol","dl","dt","dd","table","tr",
+        "blockquote","pre","section","article","header","footer","nav",
+        "aside","main","figure","figcaption","center","address","fieldset",
+        "form","hgroup","caption","thead","tbody","tfoot",
+    };
+    for (size_t j = 0; j < sizeof BLOCK / sizeof BLOCK[0]; ++j)
+        if (!strcmp(name, BLOCK[j])) { html_break(c); return; }
+    /* Anything else (span, font, a, td, ...): tags drop, text stays. A cell
+     * boundary still needs a gap between words. */
+    if (!strcmp(name, "td") || !strcmp(name, "th")) {
+        size_t len = c->doc->len;
+        if (len > c->line_start && c->doc->data[len - 1] != ' ')
+            data_append_styled(c->doc, " ", 1, c->style_mask);
+    }
+}
+
+/* Feed a chunk of raw HTML (MD_TEXT_HTML). `block`: it comes from an HTML
+ * block, where whitespace collapses; inline HTML is one tag per chunk. */
+static void html_feed(ParseCtx* c, const char* p, size_t n, int block)
+{
+    size_t i = 0;
+    while (i < n) {
+        if (c->html_skip == 2) {                         /* in a comment */
+            const char* e = NULL;
+            for (size_t k = i; k + 3 <= n; ++k)
+                if (p[k] == '-' && p[k + 1] == '-' && p[k + 2] == '>') { e = p + k; break; }
+            if (!e) return;
+            i = (size_t)(e - p) + 3;
+            c->html_skip = 0;
+            continue;
+        }
+        if (c->html_skip == 1) {                         /* rest of a tag */
+            const char* e = memchr(p + i, '>', n - i);
+            if (!e) return;
+            i = (size_t)(e - p) + 1;
+            c->html_skip = 0;
+            continue;
+        }
+        if (p[i] == '<') {
+            if (i + 3 < n && p[i + 1] == '!' && p[i + 2] == '-' && p[i + 3] == '-') {
+                c->html_skip = 2;
+                i += 4;
+                continue;
+            }
+            const char* e = memchr(p + i, '>', n - i);
+            if (!e) { c->html_skip = 1; return; }
+            size_t tl = (size_t)(e - p) - i - 1;
+            if (i + 1 < n && p[i + 1] != '!' && p[i + 1] != '?')
+                html_tag(c, p + i + 1, tl);
+            i = (size_t)(e - p) + 1;
+            continue;
+        }
+        size_t s = i;
+        while (i < n && p[i] != '<') i++;
+        html_text(c, p + s, i - s, block);
+    }
+}
+
 static int cb_text(MD_TEXTTYPE t, const MD_CHAR* text, MD_SIZE size, void* ud)
 {
     ParseCtx* c = ud;
@@ -677,10 +844,22 @@ static int cb_text(MD_TEXTTYPE t, const MD_CHAR* text, MD_SIZE size, void* ud)
     if (!c->in_text_block) return 0;
     if (c->skip_text)      return 0;
 
-    /* LaTeX-math span content: prettify `\command`/`^`/`_` to Unicode instead
-     * of emitting the raw TeX. (Math spans never carry soft/hard breaks.) */
+    if (t == MD_TEXT_HTML) {
+        html_feed(c, text, size, c->in_html_block);
+        return 0;
+    }
+    if (t == MD_TEXT_ENTITY && !(c->style_mask & STYLE_MATH)) {
+        html_text(c, text, size, 0);
+        return 0;
+    }
+
+    /* Math: the TeX source as written, a line break inside it a space.
+     * (The renderer typesets it from doc->maths.) */
     if (c->style_mask & STYLE_MATH) {
-        append_math(c->doc, text, size, c->style_mask);
+        if (t == MD_TEXT_SOFTBR || t == MD_TEXT_BR)
+            data_emit(c->doc, " ", 1, c->style_mask, ctx_src_off(c, text), 0);
+        else
+            data_emit(c->doc, text, size, c->style_mask, ctx_src_off(c, text), 1);
         return 0;
     }
 
@@ -767,24 +946,46 @@ static int cb_text(MD_TEXTTYPE t, const MD_CHAR* text, MD_SIZE size, void* ud)
  *   %%comment%%  (inline or across lines)     hidden
  *   > [!kind] Title                           callout block (MdLine.callout)
  *
- * Every pass only records byte ranges to remove ("cuts"); one compaction at
- * the end shifts data/style/src_map and remaps every stored offset. Linear
- * in the document, and nothing is allocated when a note uses none of it.
+ *   text[^1]                                  footnote mark (the number)
+ *
+ * Every pass only records byte ranges to remove or replace ("cuts"); one
+ * compaction at the end shifts data/style/src_map and remaps every stored
+ * offset. Linear in the document, and nothing is allocated when a note
+ * uses none of it.
  * ---------------------------------------------------------------------- */
 
-typedef struct { size_t at, n; } Cut;
-typedef struct { Cut* v; size_t n, cap; size_t* cum; } Cuts;
+/* A cut removes data[at, at+n) and puts rep[0..rep_n) (styled rep_st) in
+ * its place: plain cuts have rep_n == 0, footnote marks replace
+ * `[^label]` with their number. */
+typedef struct {
+    size_t        at, n;
+    char          rep[8];
+    unsigned char rep_n;
+    MdStyle       rep_st;
+} Cut;
+/* del[i] / ins[i]: bytes removed / inserted by the cuts before cut i. */
+typedef struct { Cut* v; size_t n, cap; size_t* del; size_t* ins; size_t grow; } Cuts;
 
-static void cuts_add(Cuts* c, size_t at, size_t n)
+static void cuts_put(Cuts* c, size_t at, size_t n, const char* rep, size_t rep_n,
+                     MdStyle rep_st)
 {
-    if (n == 0) return;
+    if (n == 0 && rep_n == 0) return;
     if (c->n == c->cap) {
         size_t nc = c->cap ? c->cap * 2 : 32;
         Cut* nv = realloc(c->v, nc * sizeof *nv);
         if (!nv) return;
         c->v = nv; c->cap = nc;
     }
-    c->v[c->n++] = (Cut){ at, n };
+    Cut k = { at, n, { 0 }, 0, rep_st };
+    if (rep_n > sizeof k.rep) rep_n = sizeof k.rep;
+    if (rep_n) memcpy(k.rep, rep, rep_n);
+    k.rep_n = (unsigned char)rep_n;
+    c->v[c->n++] = k;
+}
+
+static void cuts_add(Cuts* c, size_t at, size_t n)
+{
+    cuts_put(c, at, n, NULL, 0, 0);
 }
 
 static int cut_cmp(const void* x, const void* y)
@@ -793,32 +994,44 @@ static int cut_cmp(const void* x, const void* y)
     return a->at < b->at ? -1 : a->at > b->at ? 1 : 0;
 }
 
-/* Sort, merge overlapping / touching cuts, and build the prefix sums the
- * remap needs. */
+/* Sort, merge overlapping / touching cuts (the first one's replacement
+ * wins), and build the prefix sums the remap needs. */
 static int cuts_finish(Cuts* c)
 {
     if (c->n == 0) return 1;
     qsort(c->v, c->n, sizeof *c->v, cut_cmp);
     size_t o = 0;
     for (size_t i = 0; i < c->n; ++i) {
-        if (o > 0 && c->v[i].at <= c->v[o - 1].at + c->v[o - 1].n) {
+        if (o > 0 && c->v[i].at <= c->v[o - 1].at + c->v[o - 1].n &&
+            !(c->v[i].rep_n && c->v[i].at == c->v[o - 1].at + c->v[o - 1].n)) {
             size_t e = c->v[i].at + c->v[i].n;
             size_t pe = c->v[o - 1].at + c->v[o - 1].n;
             if (e > pe) c->v[o - 1].n = e - c->v[o - 1].at;
+            if (!c->v[o - 1].rep_n && c->v[i].rep_n) {
+                memcpy(c->v[o - 1].rep, c->v[i].rep, sizeof c->v[i].rep);
+                c->v[o - 1].rep_n  = c->v[i].rep_n;
+                c->v[o - 1].rep_st = c->v[i].rep_st;
+            }
         } else {
             c->v[o++] = c->v[i];
         }
     }
     c->n = o;
-    c->cum = malloc((c->n + 1) * sizeof *c->cum);
-    if (!c->cum) return 0;
-    c->cum[0] = 0;
-    for (size_t i = 0; i < c->n; ++i) c->cum[i + 1] = c->cum[i] + c->v[i].n;
+    c->del = malloc((c->n + 1) * sizeof *c->del);
+    c->ins = malloc((c->n + 1) * sizeof *c->ins);
+    if (!c->del || !c->ins) return 0;
+    c->del[0] = c->ins[0] = 0;
+    for (size_t i = 0; i < c->n; ++i) {
+        c->del[i + 1] = c->del[i] + c->v[i].n;
+        c->ins[i + 1] = c->ins[i] + c->v[i].rep_n;
+    }
+    c->grow = c->ins[c->n];
     return 1;
 }
 
-/* New offset of old offset `off`. An offset inside a cut lands on the cut's
- * start, so a range end that falls in a cut still closes the range. */
+/* New offset of old offset `off`. An offset inside a cut lands where the
+ * cut's replacement starts, so a range end that falls in a cut still
+ * closes the range. */
 static size_t cuts_map(const Cuts* c, size_t off)
 {
     size_t lo = 0, hi = c->n;              /* first cut with at >= off */
@@ -828,22 +1041,56 @@ static size_t cuts_map(const Cuts* c, size_t off)
     }
     if (lo == 0) return off;
     const Cut* k = &c->v[lo - 1];
-    size_t into = off - k->at;
-    return off - c->cum[lo - 1] - (into < k->n ? into : k->n);
+    if (off < k->at + k->n)                /* inside the cut */
+        return k->at - c->del[lo - 1] + c->ins[lo - 1];
+    return off - c->del[lo] + c->ins[lo];
 }
 
 static void cuts_apply(MdDoc* d, const Cuts* c)
 {
+    /* Replacements can make the text longer: then build fresh arrays. */
+    char*    data = d->data;
+    MdStyle* style = d->style;
+    size_t*  smap = d->src_map;
+    size_t   cap = d->cap;
+    if (c->grow) {
+        cap   = d->len + c->grow + 1;
+        data  = malloc(cap);
+        style = malloc(cap * sizeof *style);
+        smap  = malloc(cap * sizeof *smap);
+        if (!data || !style || !smap) { free(data); free(style); free(smap); return; }
+    }
     size_t w = 0, ci = 0;
     for (size_t r = 0; r < d->len; ) {
-        if (ci < c->n && r == c->v[ci].at) { r += c->v[ci].n; ci++; continue; }
-        d->data[w]    = d->data[r];
-        d->style[w]   = d->style[r];
-        d->src_map[w] = d->src_map[r];
+        if (ci < c->n && r == c->v[ci].at) {
+            const Cut* k = &c->v[ci];
+            size_t so = d->src_map[r];
+            for (size_t j = 0; j < k->rep_n; ++j) {
+                data[w] = k->rep[j]; style[w] = k->rep_st; smap[w] = so; w++;
+            }
+            r += k->n; ci++;
+            continue;
+        }
+        data[w]  = d->data[r];
+        style[w] = d->style[r];
+        smap[w]  = d->src_map[r];
         w++; r++;
+    }
+    /* A replacement at the very end of the text. */
+    while (ci < c->n && c->v[ci].at >= d->len) {
+        const Cut* k = &c->v[ci++];
+        for (size_t j = 0; j < k->rep_n; ++j) {
+            data[w] = k->rep[j]; style[w] = k->rep_st; smap[w] = MD_SRC_NONE; w++;
+        }
+    }
+    if (c->grow) {
+        free(d->data); free(d->style); free(d->src_map);
+        d->data = data; d->style = style; d->src_map = smap; d->cap = cap;
     }
     d->len = w;
     d->data[w] = 0;
+    d->style[w] = 0;
+    d->src_map[w] = MD_SRC_NONE;
 
     for (size_t i = 0; i < d->line_count; ++i) {
         MdLine* l = &d->lines[i];
@@ -864,6 +1111,10 @@ static void cuts_apply(MdDoc* d, const Cuts* c)
         d->links[i].start = cuts_map(c, d->links[i].start);
         d->links[i].end   = cuts_map(c, d->links[i].end);
     }
+    for (size_t i = 0; i < d->math_count; ++i) {
+        d->maths[i].start = cuts_map(c, d->maths[i].start);
+        d->maths[i].end   = cuts_map(c, d->maths[i].end);
+    }
 }
 
 /* Lines whose text the pass can touch: not code, diagrams, images, rules. */
@@ -873,7 +1124,7 @@ static int obs_text_line(LineKind k)
            k != LINE_BLANK && k != LINE_HR;
 }
 
-static int obs_raw(unsigned char st) { return (st & (STYLE_CODE | STYLE_MATH)) != 0; }
+static int obs_raw(MdStyle st) { return (st & (STYLE_CODE | STYLE_MATH)) != 0; }
 
 /* ---- callouts ---- */
 
@@ -965,7 +1216,8 @@ static void callouts_pass(MdDoc* d, const char* src, size_t src_len, Cuts* cuts)
     }
     if (heads == 0) return;
 
-    MdLine* out = malloc((d->line_count + heads) * sizeof *out);
+    size_t out_cap = d->line_count + heads;
+    MdLine* out = malloc(out_cap * sizeof *out);
     if (!out) return;
     size_t o = 0;
     unsigned char cur = 0;          /* kind of the callout being continued */
@@ -1017,7 +1269,7 @@ static void callouts_pass(MdDoc* d, const char* src, size_t src_len, Cuts* cuts)
     free(d->lines);
     d->lines      = out;
     d->line_count = o;
-    d->line_cap   = d->line_count + heads;
+    d->line_cap   = out_cap;       /* what was allocated, not o + heads */
 }
 
 /* ---- %%comments%% ---- */
@@ -1149,7 +1401,395 @@ static void drop_emptied_lines(MdDoc* d, const size_t* old_len)
     d->line_count = o;
 }
 
-static void obsidian_post(MdDoc* d, const char* src, size_t src_len)
+/* ---- footnotes -------------------------------------------------------------
+ * md4c has no footnotes, so `[^label]: text` definitions are lifted out of
+ * the source before parsing (blanked in a same-length copy, so every source
+ * offset stays valid), each mark `[^label]` becomes its number in
+ * superscript, and the referenced definitions are parsed on their own and
+ * appended as a numbered list under a rule -- what Obsidian shows. */
+
+typedef struct {
+    char    label[64];
+    char*   text;       /* the definition, indentation removed            */
+    size_t* src;        /* source offset of each byte of text             */
+    size_t  len, cap;
+    int     num;        /* 1-based in order of first mark; 0 = unreferenced */
+} FnDef;
+typedef struct { FnDef* v; size_t n, cap; } FnDefs;
+
+static void fn_put(FnDef* f, const char* s, size_t n, size_t src_off, int per_byte)
+{
+    if (f->len + n + 1 > f->cap) {
+        size_t nc = f->cap ? f->cap * 2 : 128;
+        while (nc < f->len + n + 1) nc *= 2;
+        char* nt = realloc(f->text, nc);
+        if (!nt) return;
+        f->text = nt;
+        size_t* ns = realloc(f->src, nc * sizeof *ns);
+        if (!ns) return;
+        f->src = ns;
+        f->cap = nc;
+    }
+    memcpy(f->text + f->len, s, n);
+    for (size_t k = 0; k < n; ++k) f->src[f->len + k] = per_byte ? src_off + k : src_off;
+    f->len += n;
+    f->text[f->len] = 0;
+}
+
+/* Columns of leading whitespace (tab = 4) and the bytes they take. */
+static int fn_indent(const char* s, size_t n, size_t* bytes)
+{
+    int col = 0;
+    size_t i = 0;
+    while (i < n && (s[i] == ' ' || s[i] == '\t')) {
+        col = s[i] == '\t' ? (col / 4 + 1) * 4 : col + 1;
+        i++;
+    }
+    *bytes = i;
+    return col;
+}
+
+/* `[^label]:` at the start of s (after <= 3 spaces): the label's range and
+ * where the definition text starts. */
+static int fn_def_head(const char* s, size_t n, size_t* ls, size_t* le, size_t* body)
+{
+    size_t ib;
+    if (fn_indent(s, n, &ib) > 3) return 0;
+    size_t i = ib;
+    if (i + 4 > n || s[i] != '[' || s[i + 1] != '^') return 0;
+    size_t k = i + 2;
+    while (k < n && s[k] != ']' && s[k] != ' ' && s[k] != '\t' && s[k] != '[') k++;
+    if (k >= n || s[k] != ']' || k == i + 2 || k - (i + 2) >= 64) return 0;
+    if (k + 1 >= n || s[k + 1] != ':') return 0;
+    *ls = i + 2; *le = k;
+    size_t b = k + 2;
+    while (b < n && (s[b] == ' ' || s[b] == '\t')) b++;
+    *body = b;
+    return 1;
+}
+
+static int fn_blank(const char* s, size_t n)
+{
+    for (size_t i = 0; i < n; ++i) if (s[i] != ' ' && s[i] != '\t' && s[i] != '\r') return 0;
+    return 1;
+}
+
+/* Find every definition in src[0..len) (offsets relative to base), outside
+ * code fences. Fills defs and returns a same-length copy with the
+ * definitions blanked (NULL when there are none). */
+static char* fn_scan(const char* src, size_t len, size_t base, FnDefs* defs)
+{
+    char*  copy = NULL;
+    int    fence = 0;            /* open fence: its char, 0 = none */
+    size_t fence_n = 0;
+    size_t i = 0;
+    while (i < len) {
+        size_t ls = i;
+        while (i < len && src[i] != '\n') i++;
+        size_t le = i;
+        if (i < len) i++;
+        size_t ll = le - ls;
+        const char* L = src + ls;
+
+        /* ``` / ~~~ fences: definitions inside code are code. */
+        size_t ib;
+        int ind = fn_indent(L, ll, &ib);
+        if (ind <= 3 && ib + 3 <= ll && (L[ib] == '`' || L[ib] == '~')) {
+            size_t k = ib;
+            while (k < ll && L[k] == L[ib]) k++;
+            if (k - ib >= 3) {
+                if (!fence) { fence = L[ib]; fence_n = k - ib; }
+                else if (L[ib] == fence && k - ib >= fence_n) fence = 0;
+                continue;
+            }
+        }
+        if (fence) continue;
+
+        size_t lbs, lbe, body;
+        if (!fn_def_head(L, ll, &lbs, &lbe, &body)) continue;
+        if (defs->n == defs->cap) {
+            size_t nc = defs->cap ? defs->cap * 2 : 8;
+            FnDef* nv = realloc(defs->v, nc * sizeof *nv);
+            if (!nv) break;
+            defs->v = nv; defs->cap = nc;
+        }
+        FnDef* f = &defs->v[defs->n++];
+        memset(f, 0, sizeof *f);
+        memcpy(f->label, L + lbs, lbe - lbs);
+        f->label[lbe - lbs] = 0;
+        size_t te = le;
+        if (te > ls && src[te - 1] == '\r') te--;
+        fn_put(f, src + ls + body, te - (ls + body), base + ls + body, 1);
+        fn_put(f, "\n", 1, MD_SRC_NONE, 0);
+        size_t def_end = i;
+
+        /* Continuation: indented lines (4+ columns, blank lines between
+         * them kept), or a lazy line right under text that doesn't open
+         * another block or definition. */
+        int prev_blank = 0;
+        while (i < len) {
+            size_t ns = i, ne = i;
+            while (ne < len && src[ne] != '\n') ne++;
+            size_t nn = ne - ns;
+            const char* N = src + ns;
+            size_t next = ne < len ? ne + 1 : ne;
+            size_t nb;
+            if (fn_blank(N, nn)) {
+                /* Blank: part of the footnote only if indented text follows. */
+                size_t j = next;
+                while (j < len) {
+                    size_t js = j;
+                    while (j < len && src[j] != '\n') j++;
+                    if (!fn_blank(src + js, j - js)) {
+                        size_t jb;
+                        if (fn_indent(src + js, j - js, &jb) < 4) j = len + 1;
+                        break;
+                    }
+                    if (j < len) j++;
+                }
+                if (j > len || j >= len) break;
+                fn_put(f, "\n", 1, MD_SRC_NONE, 0);
+                prev_blank = 1;
+                i = next;
+                continue;
+            }
+            int nind = fn_indent(N, nn, &nb);
+            size_t d0 = 0, d1 = 0, d2 = 0;
+            if (nind >= 4) {
+                /* Strip four columns of indentation. */
+                size_t k = 0; int col = 0;
+                while (k < nn && col < 4 && (N[k] == ' ' || N[k] == '\t')) {
+                    col = N[k] == '\t' ? (col / 4 + 1) * 4 : col + 1;
+                    k++;
+                }
+                size_t te2 = nn;
+                if (te2 > k && N[te2 - 1] == '\r') te2--;
+                fn_put(f, N + k, te2 - k, base + ns + k, 1);
+                fn_put(f, "\n", 1, MD_SRC_NONE, 0);
+            } else if (!prev_blank && !fn_def_head(N, nn, &d0, &d1, &d2) &&
+                       !strchr("#>-*+|`~=_", N[nb]) &&
+                       !(N[nb] >= '0' && N[nb] <= '9')) {
+                size_t te2 = nn;
+                if (te2 > nb && N[te2 - 1] == '\r') te2--;
+                fn_put(f, N + nb, te2 - nb, base + ns + nb, 1);
+                fn_put(f, "\n", 1, MD_SRC_NONE, 0);
+            } else {
+                break;
+            }
+            prev_blank = 0;
+            i = next;
+            def_end = i;
+        }
+        i = def_end;
+
+        /* Blank the definition out of the copy md4c will parse. */
+        if (!copy) {
+            copy = malloc(len + 1);
+            if (!copy) break;
+            memcpy(copy, src, len);
+            copy[len] = 0;
+        }
+        for (size_t k = ls; k < def_end; ++k)
+            if (copy[k] != '\n' && copy[k] != '\r') copy[k] = ' ';
+    }
+    return copy;
+}
+
+static void fn_free(FnDefs* defs)
+{
+    for (size_t i = 0; i < defs->n; ++i) { free(defs->v[i].text); free(defs->v[i].src); }
+    free(defs->v);
+    memset(defs, 0, sizeof *defs);
+}
+
+static FnDef* fn_find(FnDefs* defs, const char* s, size_t n)
+{
+    for (size_t i = 0; i < defs->n; ++i)
+        if (strlen(defs->v[i].label) == n && !memcmp(defs->v[i].label, s, n))
+            return &defs->v[i];
+    return NULL;
+}
+
+/* Marks `[^label]` with a definition become their number, superscript and
+ * linked to "#fn-N". */
+static void footnote_marks_pass(MdDoc* d, FnDefs* defs, Cuts* cuts)
+{
+    if (!defs || defs->n == 0) return;
+    int next = 0;
+    for (size_t li = 0; li < d->line_count; ++li) {
+        const MdLine* l = &d->lines[li];
+        if (!obs_text_line(l->kind)) continue;
+        size_t e = l->start + l->len;
+        for (size_t i = l->start; i + 3 < e; ++i) {
+            if (d->data[i] != '[' || d->data[i + 1] != '^' || obs_raw(d->style[i])) continue;
+            size_t k = i + 2;
+            while (k < e && d->data[k] != ']' && d->data[k] != ' ' && d->data[k] != '[') k++;
+            if (k >= e || d->data[k] != ']' || k == i + 2) continue;
+            FnDef* f = fn_find(defs, d->data + i + 2, k - (i + 2));
+            if (!f) continue;
+            if (!f->num) f->num = ++next;
+            char num[8];
+            int nl = snprintf(num, sizeof num, "%d", f->num);
+            MdStyle st = (MdStyle)((d->style[i] & ~(STYLE_HL_MASK | STYLE_SUB)) |
+                                   STYLE_SUP | STYLE_LINK);
+            cuts_put(cuts, i, k + 1 - i, num, (size_t)nl, st);
+            if (d->link_count >= d->link_cap) {
+                size_t nc = d->link_cap ? d->link_cap * 2 : 8;
+                MdLink* nv = realloc(d->links, nc * sizeof *nv);
+                if (!nv) return;
+                d->links = nv; d->link_cap = nc;
+            }
+            char href[24];
+            snprintf(href, sizeof href, "#fn-%d", f->num);
+            char* h = malloc(strlen(href) + 1);
+            if (h) strcpy(h, href);
+            d->links[d->link_count++] = (MdLink){ .start = i, .end = k + 1, .href = h };
+            i = k;
+        }
+    }
+}
+
+static void doc_append_bytes(MdDoc* d, const MdDoc* s, const FnDef* f)
+{
+    buffers_reserve(d, s->len);
+    memcpy(d->data + d->len, s->data, s->len);
+    for (size_t k = 0; k < s->len; ++k) {
+        d->style[d->len + k] = s->style[k];
+        size_t so = s->src_map[k];
+        d->src_map[d->len + k] = (so != MD_SRC_NONE && so < f->len) ? f->src[so] : MD_SRC_NONE;
+    }
+    d->len += s->len;
+    d->data[d->len] = 0;
+    d->style[d->len] = 0;
+    d->src_map[d->len] = MD_SRC_NONE;
+}
+
+/* The referenced definitions, in number order, under a rule at the end. */
+static void footnotes_append(MdDoc* d, FnDefs* defs)
+{
+    int count = 0;
+    for (size_t i = 0; i < defs->n; ++i) if (defs->v[i].num > count) count = defs->v[i].num;
+    if (!count) return;
+
+    /* The rule above the footnotes, unless the note already ends in one. */
+    size_t last = d->line_count;
+    while (last > 0 && d->lines[last - 1].kind == LINE_BLANK) last--;
+    lines_reserve(d, 2);
+    if (last > 0 && d->lines[last - 1].kind == LINE_HR) {
+        d->line_count = last;
+        d->footnotes_line = last;
+    } else {
+        d->lines[d->line_count++] = (MdLine){ .kind = LINE_BLANK, .start = d->len, .cached_h = -1 };
+        d->footnotes_line = d->line_count + 1;
+        d->lines[d->line_count++] = (MdLine){ .kind = LINE_HR, .start = d->len, .cached_h = -1 };
+    }
+
+    for (int num = 1; num <= count; ++num) {
+        FnDef* f = NULL;
+        for (size_t i = 0; i < defs->n; ++i) if (defs->v[i].num == num) f = &defs->v[i];
+        if (!f) continue;
+        MdDoc sub;
+        md_doc_parse(f->text ? f->text : "", f->len, &sub);
+        size_t base = d->len;
+        doc_append_bytes(d, &sub, f);
+        lines_reserve(d, sub.line_count + 1);
+        int first = 1;
+        for (size_t k = 0; k < sub.line_count; ++k) {
+            MdLine L = sub.lines[k];
+            L.start += base;
+            L.task_mark_off = 0;
+            L.cached_h = -1;
+            if (first && L.kind != LINE_BLANK) {
+                if (L.kind == LINE_NORMAL || L.kind == LINE_QUOTE) {
+                    L.kind = LINE_LIST;
+                    L.list_num = num;
+                    L.list_delim = '.';
+                    L.indent = 1;
+                } else {
+                    /* A footnote that opens with a block: number it on a
+                     * line of its own. */
+                    MdLine head = { .kind = LINE_LIST, .indent = 1, .start = L.start,
+                                    .cached_h = -1, .list_num = num, .list_delim = '.' };
+                    d->lines[d->line_count++] = head;
+                    lines_reserve(d, sub.line_count - k + 1);
+                    L.indent += 1;
+                }
+                first = 0;
+            } else {
+                L.indent += 1;
+            }
+            d->lines[d->line_count++] = L;
+        }
+        /* Links and wiki links inside the footnote move with its text. */
+        for (size_t k = 0; k < sub.wiki_count; ++k) {
+            if (d->wiki_count >= d->wiki_cap) {
+                size_t nc = d->wiki_cap ? d->wiki_cap * 2 : 8;
+                MdWiki* nv = realloc(d->wikis, nc * sizeof *nv);
+                if (!nv) break;
+                d->wikis = nv; d->wiki_cap = nc;
+            }
+            MdWiki w = sub.wikis[k];
+            w.start += base; w.end += base; w.name_start += base;
+            d->wikis[d->wiki_count++] = w;
+            sub.wikis[k].target = NULL;
+        }
+        for (size_t k = 0; k < sub.link_count; ++k) {
+            if (d->link_count >= d->link_cap) {
+                size_t nc = d->link_cap ? d->link_cap * 2 : 8;
+                MdLink* nv = realloc(d->links, nc * sizeof *nv);
+                if (!nv) break;
+                d->links = nv; d->link_cap = nc;
+            }
+            MdLink lk = sub.links[k];
+            lk.start += base; lk.end += base;
+            d->links[d->link_count++] = lk;
+            sub.links[k].href = NULL;
+        }
+        for (size_t k = 0; k < sub.math_count; ++k) {
+            if (d->math_count >= d->math_cap) {
+                size_t nc = d->math_cap ? d->math_cap * 2 : 8;
+                MdMath* nv = realloc(d->maths, nc * sizeof *nv);
+                if (!nv) break;
+                d->maths = nv; d->math_cap = nc;
+            }
+            MdMath m = sub.maths[k];
+            m.start += base; m.end += base;
+            d->maths[d->math_count++] = m;
+            sub.maths[k].tex = NULL;
+        }
+        md_doc_free(&sub);
+    }
+}
+
+/* ---- code highlighting ----------------------------------------------------
+ * Each fenced block's lines are classified once here (codehl.c); the class
+ * rides in the top bits of style[] so the renderer only picks a colour. */
+static void code_hl_post(MdDoc* d)
+{
+    unsigned char* cls = NULL;
+    size_t cap = 0;
+    int state = 0, prev_lang = -1;
+    for (size_t i = 0; i < d->line_count; ++i) {
+        const MdLine* l = &d->lines[i];
+        if (l->kind != LINE_CODE || !l->code_lang) { prev_lang = -1; continue; }
+        if (prev_lang != l->code_lang) state = 0;
+        prev_lang = l->code_lang;
+        if (l->len > cap) {
+            size_t nc = l->len + 64;
+            unsigned char* nb = realloc(cls, nc);
+            if (!nb) break;
+            cls = nb; cap = nc;
+        }
+        if (!l->len) { state = codehl_line(l->code_lang, state, "", 0, cls); continue; }
+        state = codehl_line(l->code_lang, state, d->data + l->start, l->len, cls);
+        for (size_t k = 0; k < l->len; ++k)
+            d->style[l->start + k] = (MdStyle)((d->style[l->start + k] & ~STYLE_HL_MASK) |
+                                               ((MdStyle)(cls[k] & 0xF) << STYLE_HL_SHIFT));
+    }
+    free(cls);
+}
+
+static void obsidian_post(MdDoc* d, const char* src, size_t src_len, FnDefs* defs)
 {
     if (!d->data || d->len == 0) return;
     Cuts cuts = { 0 };
@@ -1157,6 +1797,7 @@ static void obsidian_post(MdDoc* d, const char* src, size_t src_len)
     comments_pass(d, &cuts);
     highlights_pass(d, &cuts);
     wikis_post(d, &cuts);
+    footnote_marks_pass(d, defs, &cuts);
     if (cuts.n > 0 && cuts_finish(&cuts)) {
         size_t* old_len = malloc((d->line_count + 1) * sizeof *old_len);
         if (old_len) {
@@ -1167,7 +1808,8 @@ static void obsidian_post(MdDoc* d, const char* src, size_t src_len)
         }
     }
     free(cuts.v);
-    free(cuts.cum);
+    free(cuts.del);
+    free(cuts.ins);
 }
 
 
@@ -1212,7 +1854,7 @@ static void tags_post(MdDoc* d)
         if (le > d->len) le = d->len;
 
         for (size_t i = ls; i + 1 < le; ++i) {
-            if (d->data[i] != '#') continue;
+            if (d->data[i] != '#' || obs_raw(d->style[i])) continue;
             unsigned char prev = (i == ls) ? 0 : (unsigned char)d->data[i-1];
             if (!tag_boundary(prev)) continue;
             size_t e = i + 1;
@@ -1255,6 +1897,24 @@ int md_doc_parse(const char* src, size_t src_len, MdDoc* out)
         src     += 3;
         src_len -= 3;
     }
+    /* Footnote definitions come out of the text md4c sees (blanked in a
+     * same-length copy, so offsets into it are offsets into the source). */
+    FnDefs defs = { 0 };
+    char* fn_copy = fn_scan(src, src_len, (size_t)(src - md_orig), &defs);
+    char* parse_buf = NULL;
+    if (fn_copy) {
+        size_t pre = (size_t)(src - md_orig);
+        parse_buf = malloc(md_orig_len + 1);
+        if (parse_buf) {
+            memcpy(parse_buf, md_orig, pre);
+            memcpy(parse_buf + pre, fn_copy, src_len);
+            parse_buf[md_orig_len] = 0;
+            md_orig = parse_buf;
+            src     = parse_buf + pre;
+        }
+        free(fn_copy);
+    }
+
     ctx.src_base = md_orig;
     ctx.src_lo   = src;
     ctx.src_hi   = src + src_len;
@@ -1262,7 +1922,7 @@ int md_doc_parse(const char* src, size_t src_len, MdDoc* out)
     MD_PARSER parser = {
         .abi_version = 0,
         .flags       = MD_FLAG_TABLES | MD_FLAG_STRIKETHROUGH | MD_FLAG_TASKLISTS
-                     | MD_FLAG_LATEXMATHSPANS,
+                     | MD_FLAG_LATEXMATHSPANS | MD_FLAG_PERMISSIVEURLAUTOLINKS,
         .enter_block = cb_enter_block,
         .leave_block = cb_leave_block,
         .enter_span  = cb_enter_span,
@@ -1275,7 +1935,11 @@ int md_doc_parse(const char* src, size_t src_len, MdDoc* out)
            out->lines[out->line_count - 1].kind == LINE_BLANK) {
         out->line_count--;
     }
-    obsidian_post(out, md_orig, md_orig_len);
+    obsidian_post(out, md_orig, md_orig_len, &defs);
+    footnotes_append(out, &defs);
+    fn_free(&defs);
+    free(parse_buf);
+    code_hl_post(out);
     tags_post(out);
     /* If parsing bailed mid-link the orphaned href would leak. */
     free(ctx.link_href);
@@ -1294,5 +1958,7 @@ void md_doc_free(MdDoc* d)
     free(d->tags);
     for (size_t i = 0; i < d->link_count; ++i) free(d->links[i].href);
     free(d->links);
+    for (size_t i = 0; i < d->math_count; ++i) free(d->maths[i].tex);
+    free(d->maths);
     memset(d, 0, sizeof *d);
 }

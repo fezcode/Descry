@@ -9,6 +9,8 @@
 #include "lua_host.h"
 #include "macos_menu.h"
 #include "markdown.h"
+#include "codehl.h"
+#include "mathtex.h"
 #include "regex.h"
 #include "scriptorium.h"
 #include "scriptorium_core.h"
@@ -150,6 +152,7 @@ static void resolve_data_paths(void)
 #define MARGIN_X         36     /* doc inner padding; bumped for breathing room */
 #define MARGIN_Y         20
 #define INDENT_PX        22
+#define QUOTE_STEP       16     /* horizontal step per blockquote nesting level */
 #define SIDEBAR_PAD_X    10
 
 /* Click hit kinds. The `kind` field on struct ClickHit (defined in app.h)
@@ -1673,11 +1676,16 @@ static int font_choice_add_custom(const char* path)
 /* (Re)load every font according to the live App.cfg_* settings. Frees any
  * previously loaded font handles. Returns 0 on success, -1 if any font
  * fails to load. Reapplies the user's fallback chain after loading. */
+static void math_cache_reset(void);   /* with the math typesetting */
+
 static int app_reload_fonts(App* a)
 {
     /* Drop per-line measurement caches: they were keyed on the now-stale
      * font metrics. */
     buffer_invalidate_row_cache(&a->buf);
+
+    /* Math fonts and laid-out formulas were made at the old sizes. */
+    math_cache_reset();
 
     /* Free old. */
     if (a->font_ide)              font_destroy(a->font_ide);
@@ -1685,6 +1693,7 @@ static int app_reload_fonts(App* a)
     if (a->font_body_bold)        font_destroy(a->font_body_bold);
     if (a->font_body_italic)      font_destroy(a->font_body_italic);
     if (a->font_body_bold_italic) font_destroy(a->font_body_bold_italic);
+    if (a->font_body_small)       font_destroy(a->font_body_small);
     if (a->font_h1)               font_destroy(a->font_h1);
     if (a->font_h2)               font_destroy(a->font_h2);
     if (a->font_h3)               font_destroy(a->font_h3);
@@ -1694,7 +1703,7 @@ static int app_reload_fonts(App* a)
     if (a->font_code_bold_italic) font_destroy(a->font_code_bold_italic);
     a->font_ide = NULL;
     a->font_body = a->font_body_bold = a->font_body_italic =
-        a->font_body_bold_italic = NULL;
+        a->font_body_bold_italic = a->font_body_small = NULL;
     a->font_h1 = a->font_h2 = a->font_h3 = NULL;
     a->font_code = a->font_code_bold = a->font_code_italic =
         a->font_code_bold_italic = NULL;
@@ -1707,6 +1716,9 @@ static int app_reload_fonts(App* a)
      * window chrome (font_ide) keeps its size. */
     #define ZOOMED(v_) ((v_) + a->cfg_zoom < 6 ? 6 : (v_) + a->cfg_zoom)
     int sz  = ZOOMED(a->cfg_font_size);
+    /* Latin Modern's small x-height reads small next to most UI faces at
+     * the same size; MathJax in Obsidian scales up the same way. */
+    a->math_px = sz * 6 / 5;
     int szi = a->cfg_font_size_ide;
     int szm = ZOOMED(a->cfg_font_size_mono);
     int sh1 = ZOOMED(a->cfg_font_size_h1);
@@ -1729,6 +1741,7 @@ static int app_reload_fonts(App* a)
     a->font_body_bold         = font_create(a->renderer, fp, sz,  sb | FONT_STYLE_BOLD);
     a->font_body_italic       = font_create(a->renderer, fp, sz,  sb | FONT_STYLE_ITALIC);
     a->font_body_bold_italic  = font_create(a->renderer, fp, sz,  FONT_STYLE_BOLD_ITALIC);
+    a->font_body_small        = font_create(a->renderer, fp, sz * 3 / 4 < 6 ? 6 : sz * 3 / 4, sb);
     a->font_h1                = font_create(a->renderer, fp, sh1, sb);
     a->font_h2                = font_create(a->renderer, fp, sh2, sb);
     a->font_h3                = font_create(a->renderer, fp, sh3, sb);
@@ -1737,7 +1750,7 @@ static int app_reload_fonts(App* a)
     a->font_code_italic       = font_create(a->renderer, fpm, szm, sm | FONT_STYLE_ITALIC);
     a->font_code_bold_italic  = font_create(a->renderer, fpm, szm, FONT_STYLE_BOLD_ITALIC);
     if (!a->font_ide || !a->font_body || !a->font_body_bold ||
-        !a->font_body_italic || !a->font_body_bold_italic ||
+        !a->font_body_italic || !a->font_body_bold_italic || !a->font_body_small ||
         !a->font_h1 || !a->font_h2 || !a->font_h3 ||
         !a->font_code || !a->font_code_bold ||
         !a->font_code_italic || !a->font_code_bold_italic) {
@@ -1756,6 +1769,7 @@ static int app_reload_fonts(App* a)
             font_add_fallback(a->font_body_bold,         (path_));          \
             font_add_fallback(a->font_body_italic,       (path_));          \
             font_add_fallback(a->font_body_bold_italic,  (path_));          \
+            font_add_fallback(a->font_body_small,        (path_));          \
             font_add_fallback(a->font_h1,                (path_));          \
             font_add_fallback(a->font_h2,                (path_));          \
             font_add_fallback(a->font_h3,                (path_));          \
@@ -7660,6 +7674,7 @@ static void app_shutdown(App* a)
     if (a->font_body_bold)        font_destroy(a->font_body_bold);
     if (a->font_body_italic)      font_destroy(a->font_body_italic);
     if (a->font_body_bold_italic) font_destroy(a->font_body_bold_italic);
+    if (a->font_body_small)       font_destroy(a->font_body_small);
     if (a->font_h1)               font_destroy(a->font_h1);
     if (a->font_h2)               font_destroy(a->font_h2);
     if (a->font_h3)               font_destroy(a->font_h3);
@@ -7727,7 +7742,214 @@ static void callout_row_chrome(App* a, unsigned char kind, int y, int h)
     SDL_RenderFillRect(a->renderer, &bar);
 }
 
-static Font* pick_font(const App* a, LineKind kind, unsigned char style)
+/* ---- math typesetting (mathtex.c) ----------------------------------------
+ * Formulas are drawn with Latin Modern Math, embedded in the executable
+ * (math_font.c, generated at build time). One Font per pixel size, made on
+ * first use; laid-out formulas are cached by (TeX, size, display), so a
+ * frame only walks boxes and blits glyphs. Both caches go when the fonts
+ * reload (zoom, DPI, font settings). */
+
+extern const unsigned char descry_math_font[];
+extern const unsigned long descry_math_font_len;
+
+typedef struct { int px; Font* f; } MathFontSlot;
+static MathFontSlot g_mfonts[48];
+static int          g_mfont_n;
+static App*         g_math_app;
+
+typedef struct {
+    uint64_t h;
+    char*    tex;
+    int      px;
+    int      display;
+    MathBox* box;
+} MathCacheEnt;
+#define MATH_CACHE_CAP 1024          /* power of two */
+static MathCacheEnt* g_mcache;
+static size_t        g_mcache_n;
+
+static void math_cache_reset(void)
+{
+    if (g_mcache) {
+        for (size_t i = 0; i < MATH_CACHE_CAP; ++i) {
+            free(g_mcache[i].tex);
+            if (g_mcache[i].box) math_free(g_mcache[i].box);
+        }
+        memset(g_mcache, 0, MATH_CACHE_CAP * sizeof *g_mcache);
+    }
+    g_mcache_n = 0;
+    for (int i = 0; i < g_mfont_n; ++i) font_destroy(g_mfonts[i].f);
+    g_mfont_n = 0;
+}
+
+static Font* math_font_at(int px)
+{
+    if (px < 4)   px = 4;
+    if (px > 600) px = 600;
+    for (int i = 0; i < g_mfont_n; ++i)
+        if (g_mfonts[i].px == px) return g_mfonts[i].f;
+    if (!g_math_app) return NULL;
+    if (g_mfont_n == (int)(sizeof g_mfonts / sizeof g_mfonts[0])) {
+        /* Odd sizes piled up (big delimiters): drop the fonts, and the
+         * cached layouts that measured with them, and start over. */
+        math_cache_reset();
+    }
+    Font* f = font_create_mem(g_math_app->renderer, descry_math_font,
+                              (size_t)descry_math_font_len, px, FONT_STYLE_REGULAR);
+    if (!f) f = font_create_mem(g_math_app->renderer, descry_math_font,
+                                (size_t)descry_math_font_len, 12, FONT_STYLE_REGULAR);
+    if (!f) return NULL;
+    /* Text in \text{...} may be any script: same fallbacks as the body. */
+    if (g_math_app->font_body) {
+#if defined(_WIN32)
+        if (file_exists("C:/Windows/Fonts/segoeui.ttf"))  font_add_fallback(f, "C:/Windows/Fonts/segoeui.ttf");
+        if (file_exists("C:/Windows/Fonts/seguisym.ttf")) font_add_fallback(f, "C:/Windows/Fonts/seguisym.ttf");
+#endif
+    }
+    g_mfonts[g_mfont_n++] = (MathFontSlot){ px, f };
+    return f;
+}
+
+static int mh_measure(void* ud, int px, const char* s, size_t n)
+{
+    (void)ud;
+    Font* f = math_font_at(px);
+    return f ? font_measure(f, s, n) : (int)n * px / 2;
+}
+
+static void mh_ink(void* ud, int px, const char* s, size_t n, int* asc, int* desc)
+{
+    (void)ud;
+    Font* f = math_font_at(px);
+    if (f) font_ink(f, s, n, asc, desc);
+    else   { *asc = px * 7 / 10; *desc = px / 5; }
+}
+
+static SDL_Color rgba_color(unsigned c)
+{
+    return (SDL_Color){ (Uint8)(c >> 24), (Uint8)(c >> 16), (Uint8)(c >> 8), (Uint8)c };
+}
+
+static void mh_text(void* ud, int px, const char* s, size_t n, int x, int y, unsigned rgba)
+{
+    (void)ud;
+    Font* f = math_font_at(px);
+    if (f) font_draw_line(f, s, n, x, y, rgba_color(rgba));
+}
+
+static void mh_rect(void* ud, int x, int y, int w, int h, unsigned rgba)
+{
+    App* a = ud;
+    SDL_Color c = rgba_color(rgba);
+    SDL_SetRenderDrawBlendMode(a->renderer, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(a->renderer, c.r, c.g, c.b, c.a);
+    SDL_Rect r = { x, y, w, h };
+    SDL_RenderFillRect(a->renderer, &r);
+}
+
+/* A stroke of thickness t: a quad, with a half-alpha fringe either side so
+ * the slanted strokes of radicals and big delimiters don't stair-step. */
+static void mh_line(void* ud, float x0, float y0, float x1, float y1, float t, unsigned rgba)
+{
+    App* a = ud;
+    SDL_Color c = rgba_color(rgba);
+    float dx = x1 - x0, dy = y1 - y0;
+    float len = sqrtf(dx * dx + dy * dy);
+    if (len < 0.01f) return;
+    if (t < 1.0f) t = 1.0f;
+    float nx = -dy / len, ny = dx / len;
+    for (int pass = 0; pass < 2; ++pass) {
+        float hw = pass ? t / 2.0f + 0.5f : t / 2.0f;
+        SDL_Color cc = c;
+        if (pass) cc.a = (Uint8)(c.a / 3);
+        SDL_Vertex v[4] = {
+            { { x0 + nx * hw, y0 + ny * hw }, cc, { 0, 0 } },
+            { { x1 + nx * hw, y1 + ny * hw }, cc, { 0, 0 } },
+            { { x1 - nx * hw, y1 - ny * hw }, cc, { 0, 0 } },
+            { { x0 - nx * hw, y0 - ny * hw }, cc, { 0, 0 } },
+        };
+        int idx[6] = { 0, 1, 2, 0, 2, 3 };
+        SDL_RenderGeometry(a->renderer, NULL, v, 4, idx, 6);
+    }
+}
+
+static MathHost math_host(App* a)
+{
+    g_math_app = a;
+    return (MathHost){ a, mh_measure, mh_ink, mh_text, mh_rect, mh_line };
+}
+
+static uint64_t math_hash(const char* s, int px, int display)
+{
+    uint64_t h = 1469598103934665603ULL;
+    for (; *s; ++s) { h ^= (unsigned char)*s; h *= 1099511628211ULL; }
+    h ^= (uint64_t)px * 0x9E3779B97F4A7C15ULL;
+    h ^= (uint64_t)display;
+    return h;
+}
+
+/* The laid-out box for `tex` (cached). */
+static MathBox* math_box_get(App* a, const char* tex, int px, int display)
+{
+    if (!g_mcache) {
+        g_mcache = calloc(MATH_CACHE_CAP, sizeof *g_mcache);
+        if (!g_mcache) return NULL;
+    }
+    uint64_t h = math_hash(tex, px, display);
+    size_t i = (size_t)h & (MATH_CACHE_CAP - 1);
+    for (size_t probe = 0; probe < MATH_CACHE_CAP; ++probe) {
+        MathCacheEnt* e = &g_mcache[(i + probe) & (MATH_CACHE_CAP - 1)];
+        if (!e->tex) {
+            if (g_mcache_n >= MATH_CACHE_CAP * 3 / 4) {
+                /* Full: start over rather than evict piecemeal. Fonts stay. */
+                for (size_t k = 0; k < MATH_CACHE_CAP; ++k) {
+                    free(g_mcache[k].tex);
+                    if (g_mcache[k].box) math_free(g_mcache[k].box);
+                }
+                memset(g_mcache, 0, MATH_CACHE_CAP * sizeof *g_mcache);
+                g_mcache_n = 0;
+                return math_box_get(a, tex, px, display);
+            }
+            MathHost host = math_host(a);
+            e->tex = strdup(tex);
+            if (!e->tex) return NULL;
+            e->h = h; e->px = px; e->display = display;
+            e->box = math_layout(&host, tex, strlen(tex), px, display != 0);
+            g_mcache_n++;
+            return e->box;
+        }
+        if (e->h == h && e->px == px && e->display == display && !strcmp(e->tex, tex))
+            return e->box;
+    }
+    return NULL;
+}
+
+/* The math span that contains doc byte `off`, or NULL. */
+static const MdMath* doc_math_at(const App* a, size_t off)
+{
+    size_t lo = 0, hi = a->doc.math_count;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (a->doc.maths[mid].end <= off) lo = mid + 1; else hi = mid;
+    }
+    if (lo < a->doc.math_count && a->doc.maths[lo].start <= off &&
+        off < a->doc.maths[lo].end) return &a->doc.maths[lo];
+    return NULL;
+}
+
+static unsigned color_rgba(SDL_Color c)
+{
+    return ((unsigned)c.r << 24) | ((unsigned)c.g << 16) | ((unsigned)c.b << 8) | c.a;
+}
+
+/* Error ink for unknown TeX commands: a red that reads on the theme. */
+static SDL_Color math_err_color(const App* a)
+{
+    int lum = a->bg.r * 30 + a->bg.g * 59 + a->bg.b * 11;
+    return lum > 12800 ? (SDL_Color){ 200, 30, 30, 255 } : (SDL_Color){ 240, 90, 90, 255 };
+}
+
+static Font* pick_font(const App* a, LineKind kind, MdStyle style)
 {
     switch (kind) {
         case LINE_H1: return a->font_h1;
@@ -7739,7 +7961,8 @@ static Font* pick_font(const App* a, LineKind kind, unsigned char style)
     /* Table header cells are bold throughout, over whatever inline styles
      * (links, italics, code) the cell carries. */
     if (kind == LINE_TABLE_HEAD) style |= STYLE_BOLD;
-    if (style & STYLE_CODE) return a->font_code;
+    if (style & (STYLE_SUP | STYLE_SUB)) return a->font_body_small;
+    if (style & (STYLE_CODE | STYLE_KBD)) return a->font_code;
     /* Math renders in italic serif — the conventional look for variables. */
     if (style & STYLE_MATH)
         return (style & STYLE_BOLD) ? a->font_body_bold_italic
@@ -7750,10 +7973,39 @@ static Font* pick_font(const App* a, LineKind kind, unsigned char style)
     return a->font_body;
 }
 
-static SDL_Color pick_color(const App* a, LineKind kind, unsigned char style)
+/* Syntax colours for code blocks (codehl.h classes): a One Dark-like set on
+ * dark code backgrounds, a GitHub-light-like set on light ones. */
+static SDL_Color code_hl_color(const App* a, int cls)
+{
+    static const SDL_Color DARK[HL_COUNT] = {
+        [HL_KEYWORD]  = {198, 120, 221, 255}, [HL_STRING]   = {152, 195, 121, 255},
+        [HL_COMMENT]  = {127, 132, 142, 255}, [HL_NUMBER]   = {209, 154, 102, 255},
+        [HL_TYPE]     = {229, 192, 123, 255}, [HL_FUNCTION] = { 97, 175, 239, 255},
+        [HL_META]     = { 86, 182, 194, 255}, [HL_PROPERTY] = {224, 108, 117, 255},
+        [HL_VARIABLE] = {224, 108, 117, 255}, [HL_ADD]      = {152, 195, 121, 255},
+        [HL_DEL]      = {224, 108, 117, 255}, [HL_OPERATOR] = { 86, 182, 194, 255},
+        [HL_HEADING]  = { 97, 175, 239, 255},
+    };
+    static const SDL_Color LIGHT[HL_COUNT] = {
+        [HL_KEYWORD]  = {207,  34,  46, 255}, [HL_STRING]   = { 10,  48, 105, 255},
+        [HL_COMMENT]  = {110, 119, 129, 255}, [HL_NUMBER]   = {  5,  80, 174, 255},
+        [HL_TYPE]     = {149,  56,   0, 255}, [HL_FUNCTION] = {130,  80, 223, 255},
+        [HL_META]     = {  5,  80, 174, 255}, [HL_PROPERTY] = {  5,  80, 174, 255},
+        [HL_VARIABLE] = {149,  56,   0, 255}, [HL_ADD]      = { 17,  99,  41, 255},
+        [HL_DEL]      = {130,   7,  27, 255}, [HL_OPERATOR] = {207,  34,  46, 255},
+        [HL_HEADING]  = {  5,  80, 174, 255},
+    };
+    if (cls <= HL_NONE || cls >= HL_COUNT) return a->fg;
+    int lum = a->bg_code.r * 30 + a->bg_code.g * 59 + a->bg_code.b * 11;
+    return lum > 12800 ? LIGHT[cls] : DARK[cls];
+}
+
+static SDL_Color pick_color(const App* a, LineKind kind, MdStyle style)
 {
     if (kind >= LINE_H1 && kind <= LINE_H6) return a->fg_heading;
-    if (kind == LINE_CODE)                   return a->fg_muted;
+    if (kind == LINE_CODE)
+        return MD_STYLE_HL(style) ? code_hl_color(a, (int)MD_STYLE_HL(style))
+                                  : a->fg_muted;
     if (style & STYLE_TAG)                   return tag_color(a);
     if (style & STYLE_LINK)                  return a->fg_link;
     if (style & STYLE_CODE)                  return a->fg_muted;
@@ -7775,21 +8027,71 @@ static const Decoration* preview_decor_at(App* a, const char* p, size_t i)
 }
 
 static int styled_run(App* a, LineKind kind,
-                      const char* p, const unsigned char* st, size_t n,
+                      const char* p, const MdStyle* st, size_t n,
                       int x, int y_baseline, bool draw)
 {
     int x_start = x;
     size_t i = 0;
     while (i < n) {
-        unsigned char s = st[i];
+        MdStyle s = st[i];
         const Decoration* dec = preview_decor_at(a, p, i);
         size_t j = i + 1;
         /* break the run on style change OR decoration change */
         while (j < n && st[j] == s && preview_decor_at(a, p, j) == dec) j++;
+        /* A formula: typeset, not text. Its bytes hold the TeX; the run's
+         * width is the laid-out box (a run covering only part of the span,
+         * as when a selection is mapped, gets its share of the width). */
+        if ((s & STYLE_MATH) && p >= a->doc.data && p < a->doc.data + a->doc.len) {
+            size_t off = (size_t)(p + i - a->doc.data);
+            const MdMath* m = doc_math_at(a, off);
+            MathBox* b = m ? math_box_get(a, m->tex, a->math_px, 0) : NULL;
+            if (b) {
+                int bw, basc, bdesc;
+                math_box_metrics(b, &bw, &basc, &bdesc);
+                size_t span = m->end - m->start;
+                size_t r0 = off - m->start, r1 = r0 + (j - i);
+                if (r1 > span) r1 = span;
+                int w0 = (int)((long long)bw * (long long)r0 / (long long)span);
+                int w1 = (int)((long long)bw * (long long)r1 / (long long)span);
+                if (draw && r0 == 0) {
+                    MathHost host = math_host(a);
+                    SDL_Color c = (dec && dec->has_fg) ? dec->fg
+                                : pick_color(a, kind, (MdStyle)(s & ~STYLE_LINK));
+                    math_draw(&host, b, x, y_baseline, color_rgba(c),
+                              color_rgba(math_err_color(a)));
+                }
+                x += w1 - w0;
+                i = j;
+                continue;
+            }
+        }
         Font* f = pick_font(a, kind, s);
         int run_w = font_measure(f, p + i, j - i);
+        /* <kbd> keys sit in a keycap: padding either side of the run. */
+        int kpad = (s & STYLE_KBD) ? 5 : 0;
+        /* <sup> / <sub> and footnote marks: smaller, raised or lowered. */
+        int yb = y_baseline;
+        if (s & STYLE_SUP) yb -= font_ascent(a->font_body) * 2 / 5;
+        if (s & STYLE_SUB) yb += font_descent(a->font_body) * 3 / 4;
+        x += kpad;
         if (draw) {
             SDL_Color c = (dec && dec->has_fg) ? dec->fg : pick_color(a, kind, s);
+            if (kpad) {
+                Font* bf = a->font_body;
+                SDL_Rect kb = { x - kpad + 1, y_baseline - font_ascent(bf) + 1,
+                                run_w + 2 * kpad - 2, font_line_height(bf) - 2 };
+                SDL_SetRenderDrawBlendMode(a->renderer, SDL_BLENDMODE_BLEND);
+                SDL_SetRenderDrawColor(a->renderer, a->bg_code.r, a->bg_code.g,
+                                       a->bg_code.b, 255);
+                fill_rrect(a->renderer, kb, 4);
+                SDL_SetRenderDrawColor(a->renderer, a->fg_muted.r, a->fg_muted.g,
+                                       a->fg_muted.b, 120);
+                draw_rrect(a->renderer, kb, 4);
+                /* The keycap's thicker bottom edge. */
+                SDL_Rect sh = { kb.x + 2, kb.y + kb.h - 1, kb.w - 4, 1 };
+                SDL_RenderFillRect(a->renderer, &sh);
+                c = a->fg;
+            }
             /* Web-style marks, for themes that ask for them. */
             bool chip = (a->theme_flags & THEME_CHIPS) && kind != LINE_CODE &&
                         (s & (STYLE_TAG | STYLE_CODE));
@@ -7828,7 +8130,19 @@ static int styled_run(App* a, LineKind kind,
                 set_highlight_pen(a);
                 SDL_RenderFillRect(a->renderer, &hl);
             }
-            font_draw_line(f, p + i, j - i, x, y_baseline, c);
+            font_draw_line(f, p + i, j - i, x, yb, c);
+            if (s & (STYLE_STRIKE | STYLE_UNDER)) {
+                SDL_SetRenderDrawColor(a->renderer, c.r, c.g, c.b, 230);
+                int th = font_line_height(f) >= 28 ? 2 : 1;
+                if (s & STYLE_STRIKE) {
+                    SDL_Rect st_r = { x, yb - font_ascent(f) * 3 / 10, run_w, th };
+                    SDL_RenderFillRect(a->renderer, &st_r);
+                }
+                if (s & STYLE_UNDER) {
+                    SDL_Rect ul_r = { x, yb + 2, run_w, th };
+                    SDL_RenderFillRect(a->renderer, &ul_r);
+                }
+            }
             if (dec && dec->has_ul) {
                 int uy = y_baseline + 2;
                 SDL_SetRenderDrawColor(a->renderer,
@@ -7851,7 +8165,7 @@ static int styled_run(App* a, LineKind kind,
                 };
             }
         }
-        x += run_w;
+        x += run_w + kpad;
         i = j;
     }
     return x - x_start;
@@ -7865,6 +8179,8 @@ static void render_line(App* a, const MdLine* line, int* y_inout, bool draw)
     const int wrap_r = doc_x_right(a) - MARGIN_X;
     int x_start      = xL + MARGIN_X + line->indent * INDENT_PX;
     int y            = *y_inout;
+    /* Nested quotes step their text right past the extra bars. */
+    if (line->quote > 1 && !line->callout) x_start += (line->quote - 1) * QUOTE_STEP;
 
     if (line->kind == LINE_BLANK) { *y_inout = y + lh / 2; return; }
 
@@ -7945,12 +8261,16 @@ static void render_line(App* a, const MdLine* line, int* y_inout, bool draw)
             }                                                                  \
             if (draw && line->callout)                                         \
                 callout_row_chrome(a, line->callout, (y_row), lh);             \
-            if (draw && line->kind == LINE_QUOTE && !line->callout) {          \
-                SDL_Rect bar = { xL + MARGIN_X - 8, (y_row), 3, lh };          \
+            if (draw && line->quote > 0 && !line->callout) {                  \
+                /* One bar per nesting level, `> > text` draws two. */        \
                 SDL_Color qb = (a->theme_flags & THEME_QUOTE_BAR)              \
                                ? a->fg_link : a->fg_quote;                     \
                 SDL_SetRenderDrawColor(a->renderer, qb.r, qb.g, qb.b, 180);    \
-                SDL_RenderFillRect(a->renderer, &bar);                         \
+                for (int q_ = 0; q_ < line->quote; ++q_) {                     \
+                    SDL_Rect bar = { xL + MARGIN_X - 8 + q_ * QUOTE_STEP,      \
+                                     (y_row), 3, lh };                         \
+                    SDL_RenderFillRect(a->renderer, &bar);                     \
+                }                                                              \
             }                                                                  \
         } while (0)
 
@@ -7998,6 +8318,55 @@ static void render_line(App* a, const MdLine* line, int* y_inout, bool draw)
         }
         *y_inout = y + lh + pad;
         return;
+    }
+
+    /* `$$...$$` on its own: the formula centred in the column, with room
+     * above and below; quote bars / callout tint run its full height. */
+    if (line->math_block) {
+        size_t ms = line->start;
+        while (ms < line->start + line->len && a->doc.data[ms] == ' ') ms++;
+        const MdMath* m = doc_math_at(a, ms);
+        MathBox* b = m ? math_box_get(a, m->tex, a->math_px, 1) : NULL;
+        if (b) {
+            int bw, basc, bdesc;
+            math_box_metrics(b, &bw, &basc, &bdesc);
+            int pad = lh / 2;
+            int total = basc + bdesc + 2 * pad;
+            if (total < lh) total = lh;
+            int col_w = wrap_r - x_start;
+            int bx = bw < col_w ? x_start + (col_w - bw) / 2 : x_start;
+            if (draw) {
+                if (line->callout) callout_row_chrome(a, line->callout, y, total);
+                else if (line->quote > 0) {
+                    SDL_Color qb = (a->theme_flags & THEME_QUOTE_BAR) ? a->fg_link : a->fg_quote;
+                    SDL_SetRenderDrawColor(a->renderer, qb.r, qb.g, qb.b, 180);
+                    for (int q = 0; q < line->quote; ++q) {
+                        SDL_Rect bar = { xL + MARGIN_X - 8 + q * QUOTE_STEP, y, 3, total };
+                        SDL_RenderFillRect(a->renderer, &bar);
+                    }
+                }
+                /* Wider than the column: clip rather than spill. */
+                SDL_Rect clip = { x_start, y, wrap_r - x_start + MARGIN_X / 2, total };
+                SDL_Rect sv; SDL_bool hd;
+                fm_clip_push(a, clip, &sv, &hd);
+                MathHost host = math_host(a);
+                math_draw(&host, b, bx, y + pad + basc, color_rgba(a->fg),
+                          color_rgba(math_err_color(a)));
+                fm_clip_pop(a, &sv, hd);
+                /* One row for selection and copy: the whole formula. */
+                if (a->preview_row_count >= a->preview_row_cap) {
+                    a->preview_row_cap = a->preview_row_cap ? a->preview_row_cap * 2 : 64;
+                    a->preview_rows = realloc(a->preview_rows,
+                        a->preview_row_cap * sizeof(*a->preview_rows));
+                }
+                a->preview_rows[a->preview_row_count++] = (struct PreviewRow){
+                    .y = y, .lh = total, .x_start = bx, .font = base,
+                    .kind = line->kind, .byte_start = m->start, .byte_end = m->end,
+                };
+            }
+            *y_inout = y + total;
+            return;
+        }
     }
 
     ROW_CHROME(y);
@@ -8049,7 +8418,7 @@ static void render_line(App* a, const MdLine* line, int* y_inout, bool draw)
     if (line->len == 0) { *y_inout = y + lh; return; }
 
     const char*          data  = a->doc.data  + line->start;
-    const unsigned char* style = a->doc.style + line->start;
+    const MdStyle*       style = a->doc.style + line->start;
     size_t               len   = line->len;
 
     /* Scriptorium: the paragraph render_preview picked gets an illuminated
@@ -8084,13 +8453,14 @@ static void render_line(App* a, const MdLine* line, int* y_inout, bool draw)
              * for code lines, where leading whitespace is significant
              * (Python indents, nested braces, etc.). */
             if (line->kind != LINE_CODE) {
-                while (i < len && data[i] == ' ') i++;
+                while (i < len && data[i] == ' ' && !(style[i] & STYLE_MATH)) i++;
             }
             if (i >= len) break;
             row_start = i;
         }
         size_t w_start = i;
-        while (i < len && data[i] != ' ') i++;
+        /* A formula is one word: the spaces in its TeX don't break it. */
+        while (i < len && (data[i] != ' ' || (style[i] & STYLE_MATH))) i++;
         size_t w_len = i - w_start;
 
         int w = styled_run(a, line->kind, data + w_start, style + w_start,
@@ -8163,7 +8533,7 @@ static void render_line(App* a, const MdLine* line, int* y_inout, bool draw)
                    w_len, x, y + font_ascent(base), draw);
         x += w;
 
-        while (i < len && data[i] == ' ') {
+        while (i < len && data[i] == ' ' && !(style[i] & STYLE_MATH)) {
             int sp = font_measure(base, " ", 1);
             if (x + sp > wrap_r) { i++; continue; }
             /* A highlight runs on through the spaces between its words. */
@@ -9564,23 +9934,23 @@ static void preview_copy_button(App* a, SDL_Rect block, size_t i0, size_t i1)
  * offsets into p and returns the line count, at least 1 (an empty cell is
  * one empty line). */
 static int table_cell_wrap(App* a, LineKind kind, const char* p,
-                           const unsigned char* st, size_t n, int maxw,
+                           const MdStyle* st, size_t n, int maxw,
                            size_t seg[][2], int cap)
 {
     int count = 0;
     size_t i = 0;
     while (i < n && count < cap) {
-        while (i < n && p[i] == ' ') i++;
+        while (i < n && p[i] == ' ' && !(st[i] & STYLE_MATH)) i++;
         if (i >= n) break;
         size_t ls = i, le = i, k = i;
         for (;;) {
             size_t we = k;
-            while (we < n && p[we] != ' ') we++;
+            while (we < n && (p[we] != ' ' || (st[we] & STYLE_MATH))) we++;
             if (maxw <= 0 ||
                 styled_run(a, kind, p + ls, st + ls, we - ls, 0, 0, false) <= maxw) {
                 le = we;
                 k  = we;
-                while (k < n && p[k] == ' ') k++;
+                while (k < n && p[k] == ' ' && !(st[k] & STYLE_MATH)) k++;
                 if (k >= n) break;
                 continue;
             }
@@ -9665,7 +10035,7 @@ static void render_table_run(App* a, size_t i0, size_t i1,
     for (size_t i = i0; i < i1; ++i) {
         const MdLine* l = &a->doc.lines[i];
         const char* data = a->doc.data + l->start;
-        const unsigned char* st = a->doc.style + l->start;
+        const MdStyle* st = a->doc.style + l->start;
         size_t len = l->len;
         size_t cs = 0;
         int col = 0;
@@ -9725,7 +10095,7 @@ static void render_table_run(App* a, size_t i0, size_t i1,
         for (size_t i = i0; i < i1; ++i) {
             const MdLine* l = &a->doc.lines[i];
             const char* data = a->doc.data + l->start;
-            const unsigned char* st = a->doc.style + l->start;
+            const MdStyle* st = a->doc.style + l->start;
             int lines = 1;
             size_t cs = 0;
             int col = 0;
@@ -9766,7 +10136,7 @@ static void render_table_run(App* a, size_t i0, size_t i1,
         bool is_head = (l->kind == LINE_TABLE_HEAD);
         Font* cf = is_head ? fb : f;
         const char* data = a->doc.data + l->start;
-        const unsigned char* st = a->doc.style + l->start;
+        const MdStyle* st = a->doc.style + l->start;
         size_t len = l->len;
         int this_h = wrap ? rh[i - i0] : row_h;
 
@@ -15364,6 +15734,13 @@ static void jump_to_doc_line(App* a, size_t li)
 
 static bool jump_to_heading(App* a, const char* anchor)
 {
+    /* A footnote mark links to "#fn-N": footnote N in the section the
+     * parser appended. */
+    if (!strncmp(anchor, "fn-", 3) && a->doc.footnotes_line > 0) {
+        int n = atoi(anchor + 3);
+        for (size_t k = a->doc.footnotes_line - 1; k < a->doc.line_count; ++k)
+            if (a->doc.lines[k].list_num == n) { jump_to_doc_line(a, k); return true; }
+    }
     long li = doc_heading_line(a, anchor);
     if (li < 0) {
         char msg[300];

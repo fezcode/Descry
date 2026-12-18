@@ -77,6 +77,8 @@ typedef struct {
     Font* font_body_bold;
     Font* font_body_italic;
     Font* font_body_bold_italic;
+    Font* font_body_small;        /* <sup>, <sub>, footnote marks */
+    int   math_px;                /* pixel size formulas are set at */
 
     /* Heading sizes (single weight each). */
     Font* font_h1;

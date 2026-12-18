@@ -15,6 +15,9 @@ typedef enum {
 
 Font* font_create(SDL_Renderer* r, const char* ttf_path,
                   int pixel_size, FontStyle style);
+/* Same, from a font file held in memory (which must outlive the font). */
+Font* font_create_mem(SDL_Renderer* r, const void* data, size_t len,
+                      int pixel_size, FontStyle style);
 void  font_destroy(Font* f);
 
 /* Set the device render scale for HiDPI (Retina). Fonts created AFTER this
@@ -33,6 +36,11 @@ int   font_draw_line(Font* f, const char* utf8, size_t len,
                      int x_baseline, int y_baseline, SDL_Color color);
 
 int   font_measure(Font* f, const char* utf8, size_t len);
+
+/* How far the glyphs of utf8 actually reach above (asc) and below (desc)
+ * the baseline, in points: tighter than the font's ascent/descent, which
+ * include line gap. Both >= 0; 0/0 for blank text. */
+void  font_ink(Font* f, const char* utf8, size_t len, int* asc, int* desc);
 
 int   font_line_height(const Font* f);
 int   font_ascent     (const Font* f);

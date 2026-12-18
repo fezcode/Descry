@@ -291,20 +291,27 @@ static int select_nearest_strike(FT_Face face, int want_px, double* bm_scale)
     return 0;
 }
 
-Font* font_create(SDL_Renderer* r, const char* ttf_path,
-                  int pixel_size, FontStyle style)
+/* Open a face from a file, or from memory when `mem` is set (the memory
+ * must outlive the font: FreeType reads it lazily). */
+static Font* font_open(SDL_Renderer* r, const char* ttf_path,
+                       const void* mem, size_t mem_len,
+                       int pixel_size, FontStyle style)
 {
     Font* f = calloc(1, sizeof *f);
     f->renderer   = r;
     f->pixel_size = pixel_size;
     f->scale      = (g_render_scale >= 1.0f) ? g_render_scale : 1.0f;
     f->style      = style;
+    if (mem) ttf_path = "(embedded font)";
 
     if (FT_Init_FreeType(&f->ft_lib) != 0) {
         fprintf(stderr, "FT_Init_FreeType failed\n");
         free(f); return NULL;
     }
-    if (FT_New_Face(f->ft_lib, ttf_path, 0, &f->ft_face) != 0) {
+    int err = mem ? FT_New_Memory_Face(f->ft_lib, (const FT_Byte*)mem,
+                                       (FT_Long)mem_len, 0, &f->ft_face)
+                  : FT_New_Face(f->ft_lib, ttf_path, 0, &f->ft_face);
+    if (err != 0) {
         fprintf(stderr, "FT_New_Face failed for %s\n", ttf_path);
         FT_Done_FreeType(f->ft_lib); free(f); return NULL;
     }
@@ -382,6 +389,19 @@ Font* font_create(SDL_Renderer* r, const char* ttf_path,
     return f;
 }
 
+Font* font_create(SDL_Renderer* r, const char* ttf_path,
+                  int pixel_size, FontStyle style)
+{
+    return font_open(r, ttf_path, NULL, 0, pixel_size, style);
+}
+
+Font* font_create_mem(SDL_Renderer* r, const void* data, size_t len,
+                      int pixel_size, FontStyle style)
+{
+    if (!data || !len) return NULL;
+    return font_open(r, NULL, data, len, pixel_size, style);
+}
+
 void font_add_fallback(Font* f, const char* ttf_path)
 {
     if (!f) return;
@@ -413,6 +433,11 @@ void font_destroy(Font* f)
 }
 
 /* ---------- shape + draw / measure (single font, no fallback) ---------- */
+/* Ink extent accumulated by shape_run when g_ink is set: how far the drawn
+ * glyphs reach above and below the baseline, in logical points. */
+typedef struct { double top, bot; int any; } Ink;
+static Ink* g_ink;
+
 static int shape_run(Font* f, const char* utf8, size_t len,
                      int x, int y_baseline, SDL_Color color, int draw)
 {
@@ -452,6 +477,17 @@ static int shape_run(Font* f, const char* utf8, size_t len,
     double pen_x = x;
     double pen_y = y_baseline;
     for (unsigned int i = 0; i < n; ++i) {
+        if (g_ink) {
+            GlyphSlot* g = glyph_load(f, infos[i].codepoint);
+            if (g && g->h > 0) {
+                double yo  = (poss[i].y_offset >> 6) * k;
+                double top = (g->bearing_y) * k + yo;
+                double bot = (g->h - g->bearing_y) * k - yo;
+                if (!g_ink->any || top > g_ink->top) g_ink->top = top;
+                if (!g_ink->any || bot > g_ink->bot) g_ink->bot = bot;
+                g_ink->any = 1;
+            }
+        }
         if (draw) {
             GlyphSlot* g = glyph_load(f, infos[i].codepoint);
             if (g && g->tex) {
@@ -540,6 +576,19 @@ int font_measure(Font* f, const char* utf8, size_t len)
 {
     SDL_Color c = {0,0,0,0};
     return run_with_fallback(f, utf8, len, 0, 0, c, 0);
+}
+
+void font_ink(Font* f, const char* utf8, size_t len, int* asc, int* desc)
+{
+    Ink ink = { 0, 0, 0 };
+    SDL_Color c = {0,0,0,0};
+    g_ink = &ink;
+    run_with_fallback(f, utf8, len, 0, 0, c, 0);
+    g_ink = NULL;
+    *asc  = ink.any ? (int)ceil(ink.top) : 0;
+    *desc = ink.any ? (int)ceil(ink.bot) : 0;
+    if (*asc < 0) *asc = 0;
+    if (*desc < 0) *desc = 0;
 }
 
 int font_line_height(const Font* f) { return f ? f->line_height : 0; }

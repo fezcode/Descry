@@ -45,7 +45,18 @@ typedef enum {
     STYLE_MATH   = 1 << 5,   /* inline/display `$…$` LaTeX-math span */
     STYLE_TAG    = 1 << 6,   /* `#tag` span */
     STYLE_HIGHLIGHT = 1 << 7,/* `==highlight==` span (markers hidden) */
+    STYLE_KBD    = 1 << 8,   /* <kbd>key</kbd> */
+    STYLE_SUP    = 1 << 9,   /* <sup>, a footnote reference */
+    STYLE_SUB    = 1 << 10,  /* <sub> */
+    STYLE_UNDER  = 1 << 11,  /* <u> / <ins> */
 } StyleFlags;
+
+/* The STYLE_* flags of one rendered byte. In a code block the top four
+ * bits hold the byte's syntax-highlight class (codehl.h HL_*) instead. */
+typedef unsigned short MdStyle;
+#define STYLE_HL_SHIFT 12
+#define STYLE_HL_MASK  0xF000u
+#define MD_STYLE_HL(st) (((st) & STYLE_HL_MASK) >> STYLE_HL_SHIFT)
 
 /* Obsidian callout kinds, `> [!note] Title`. Aliases fold onto these
  * (summary/tldr -> ABSTRACT, hint/important -> TIP, ...); an unknown kind
@@ -88,6 +99,16 @@ typedef struct {
     unsigned char callout;
     unsigned char callout_head;
     char          callout_fold;
+    /* Blockquote nesting depth: 0 outside a quote, 2 for `> > text`. Every
+     * kind of line carries it (a heading or list inside a quote too), so
+     * the renderer draws one bar per level. */
+    unsigned char quote;
+    /* LINE_CODE: the fence's language (codehl_lang), 0 for none. Its
+     * bytes' token classes sit in the STYLE_HL bits of style[]. */
+    unsigned char code_lang;
+    /* The line is one `$$...$$` formula and nothing else: drawn as a
+     * centred display block. */
+    unsigned char math_block;
 } MdLine;
 
 /* `[[note-name]]` Obsidian-style wiki link found in the text. The full byte
@@ -130,6 +151,13 @@ typedef struct {
     char*  href;
 } MdLink;
 
+/* One math span: data[start, end) shows its TeX; `display` for `$$...$$`. */
+typedef struct {
+    size_t start, end;
+    char*  tex;
+    int    display;
+} MdMath;
+
 /* src_map[i] is the SOURCE byte offset that produced rendered byte data[i]
  * (relative to the buffer passed to md_doc_parse), or MD_SRC_NONE for bytes
  * with no source origin (synthesized separators, entity-decoded text, etc.).
@@ -138,7 +166,7 @@ typedef struct {
 
 typedef struct {
     char*          data;
-    unsigned char* style;        /* parallel to data, one byte per byte */
+    MdStyle*       style;        /* parallel to data, one per byte */
     size_t*        src_map;      /* parallel to data; source offset per byte */
     size_t         len, cap;
     MdLine*        lines;
@@ -149,6 +177,14 @@ typedef struct {
     size_t         tag_count, tag_cap;
     MdLink*        links;
     size_t         link_count, link_cap;
+    /* `$...$` / `$$...$$` spans: their bytes in data hold the TeX source
+     * (STYLE_MATH); the renderer lays each out from `tex`. */
+    MdMath*        maths;
+    size_t         math_count, math_cap;
+    /* Footnotes: index + 1 of the line where the footnotes section starts
+     * (its rule), 0 when the note has none. A footnote mark is a link to
+     * "#fn-N"; footnote N is the line from here on with list_num == N. */
+    size_t         footnotes_line;
 } MdDoc;
 
 int  md_doc_parse(const char* src, size_t src_len, MdDoc* out);
