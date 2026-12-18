@@ -2248,13 +2248,29 @@ static void fm_prop_append(struct FmProp* p, const char* s, size_t n, bool item)
 {
     while (n > 0 && (*s == ' ' || *s == '\t')) { s++; n--; }
     while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r')) n--;
+    char q = 0;
     if (n >= 2 && ((s[0] == '"' && s[n - 1] == '"') ||
                    (s[0] == '\'' && s[n - 1] == '\'')))
-    { s++; n -= 2; }
+    { q = s[0]; s++; n -= 2; }
     if (n == 0) return;
+    /* Undo YAML's escapes: '' inside '...', \" and \\ inside "...". */
+    char un[512];
+    if (q && n < sizeof un && memchr(s, q == '"' ? '\\' : '\'', n)) {
+        size_t o = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (q == '\'' && s[i] == '\'' && i + 1 < n && s[i + 1] == '\'') i++;
+            else if (q == '"' && s[i] == '\\' && i + 1 < n &&
+                     (s[i + 1] == '"' || s[i + 1] == '\\')) i++;
+            else if (q == '"' && s[i] == '\\')
+                p->trunc = true;   /* \n, \t, \u...: shown raw, not edited */
+            un[o++] = s[i];
+        }
+        s = un; n = o;
+    }
     size_t cur = strlen(p->val);
     size_t sep = cur ? 1 : 0;
     if (cur + sep + n + 1 > sizeof p->val) {
+        p->trunc = true;
         if (cur + sep + 1 >= sizeof p->val) return;
         n = sizeof p->val - cur - sep - 1;
     }
@@ -2263,10 +2279,112 @@ static void fm_prop_append(struct FmProp* p, const char* s, size_t n, bool item)
     p->val[cur + n] = 0;
 }
 
+/* Parse a frontmatter date: `YYYY-MM-DD`, optionally followed by `T` or a
+ * space and `HH:MM` or `HH:MM:SS`. Anything else (a time zone, prose) is
+ * not a date, so the picker never rewrites what it does not understand.
+ * Out-parameters may be NULL. */
+static int fm_days_in_month(int y, int m)
+{
+    static const int D[12] = { 31,28,31,30,31,30,31,31,30,31,30,31 };
+    if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0)) return 29;
+    return (m >= 1 && m <= 12) ? D[m - 1] : 30;
+}
+
+static bool fm_parse_date(const char* s, int* oy, int* om, int* od,
+                          int* oh, int* omi, int* ose,
+                          bool* has_time, bool* has_sec)
+{
+    #define DG(i) (s[i] >= '0' && s[i] <= '9')
+    #define DV(i) (s[i] - '0')
+    for (int i = 0; i < 10; ++i)
+        if (i == 4 || i == 7 ? s[i] != '-' : !DG(i)) return false;
+    int y = DV(0) * 1000 + DV(1) * 100 + DV(2) * 10 + DV(3);
+    int m = DV(5) * 10 + DV(6), d = DV(8) * 10 + DV(9);
+    if (m < 1 || m > 12 || d < 1 || d > fm_days_in_month(y, m)) return false;
+    int h = 0, mi = 0, se = 0;
+    bool t = false, sec = false;
+    if (s[10]) {
+        if (s[10] != 'T' && s[10] != ' ') return false;
+        const char* q = s + 11;
+        if (!(q[0] >= '0' && q[0] <= '9' && q[1] >= '0' && q[1] <= '9' &&
+              q[2] == ':' && q[3] >= '0' && q[3] <= '9' &&
+              q[4] >= '0' && q[4] <= '9')) return false;
+        h  = (q[0] - '0') * 10 + (q[1] - '0');
+        mi = (q[3] - '0') * 10 + (q[4] - '0');
+        q += 5;
+        if (*q == ':') {
+            if (!(q[1] >= '0' && q[1] <= '9' && q[2] >= '0' && q[2] <= '9'))
+                return false;
+            se = (q[1] - '0') * 10 + (q[2] - '0');
+            sec = true;
+            q += 3;
+        }
+        if (*q || h > 23 || mi > 59 || se > 59) return false;
+        t = true;
+    }
+    #undef DG
+    #undef DV
+    if (oy) *oy = y;
+    if (om) *om = m;
+    if (od) *od = d;
+    if (oh) *oh = h;
+    if (omi) *omi = mi;
+    if (ose) *ose = se;
+    if (has_time) *has_time = t;
+    if (has_sec) *has_sec = sec;
+    return true;
+}
+
+/* The type Obsidian's .obsidian/types.json gives `key`: 1 = date,
+ * 2 = datetime, 3 = checkbox, 4 = a list (multitext / tags / aliases),
+ * 0 = anything else or no file. The file is read once per vault scan;
+ * without one, `tags`, `aliases` and `cssclasses` are lists. */
+static int obs_type_of(App* a, const char* key)
+{
+    if (!a->obs_types_valid || a->obs_types_gen != a->vault.gen) {
+        free(a->obs_types);
+        a->obs_types = NULL;
+        if (a->vault.dir && *a->vault.dir) {
+            char path[1024];
+            snprintf(path, sizeof path, "%s/.obsidian/types.json", a->vault.dir);
+            a->obs_types = slurp(path, NULL);
+        }
+        a->obs_types_gen   = a->vault.gen;
+        a->obs_types_valid = true;
+    }
+    int fallback = (!SDL_strcasecmp(key, "tags") || !SDL_strcasecmp(key, "tag") ||
+                    !SDL_strcasecmp(key, "aliases") ||
+                    !SDL_strcasecmp(key, "cssclasses")) ? 4 : 0;
+    if (!a->obs_types || !*key) return fallback;
+    size_t kl = strlen(key);
+    for (const char* p = a->obs_types; (p = strchr(p, '"')) != NULL; ) {
+        p++;
+        if (strncmp(p, key, kl) != 0 || p[kl] != '"') {
+            const char* e = strchr(p, '"');     /* skip to the string's end */
+            if (!e) break;
+            p = e + 1;
+            continue;
+        }
+        const char* q = p + kl + 1;
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+        if (*q != ':') { p = q; continue; }
+        q++;
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+        if (!strncmp(q, "\"datetime\"", 10)) return 2;
+        if (!strncmp(q, "\"date\"", 6))      return 1;
+        if (!strncmp(q, "\"checkbox\"", 10)) return 3;
+        if (!strncmp(q, "\"multitext\"", 11) || !strncmp(q, "\"tags\"", 6) ||
+            !strncmp(q, "\"aliases\"", 9)) return 4;
+        return fallback;
+    }
+    return fallback;
+}
+
 /* Collect every top-level property of the frontmatter into a->fm_props.
  * Scalars, flow lists `[a, b]`, block lists `- a`, and folded / literal
- * block scalars (`>` / `|`, joined into one line) are understood. */
-static void fm_collect_props(App* a, const char* fm, size_t fm_len)
+ * block scalars (`>` / `|`, joined into one line) are understood. `base` is
+ * where `fm` starts in buf.data, so each value's source range can be kept. */
+static void fm_collect_props(App* a, const char* fm, size_t fm_len, size_t base)
 {
     a->fm_prop_count = 0;
     int cap = (int)(sizeof a->fm_props / sizeof a->fm_props[0]);
@@ -2289,11 +2407,21 @@ static void fm_collect_props(App* a, const char* fm, size_t fm_len)
             if (fm[p] == '-' && block != 2 &&
                 (p + 1 == le || fm[p + 1] == ' ' || fm[p + 1] == '\t'))
             {
+                if (!cur->list) {
+                    size_t il = p - ls;
+                    if (il >= sizeof cur->indent) il = sizeof cur->indent - 1;
+                    memcpy(cur->indent, fm + ls, il);
+                    cur->indent[il] = 0;
+                    cur->style = 2;
+                }
                 cur->list = true;
                 fm_prop_append(cur, fm + p + 1, le - p - 1, true);
             } else if (indented && block == 2) {
                 fm_prop_append(cur, fm + p, le - p, false);
+            } else {
+                cur->trunc = true;      /* nested YAML: hands off */
             }
+            cur->src_end = base + le;
             continue;
         }
         if (indented) continue;
@@ -2313,15 +2441,24 @@ static void fm_collect_props(App* a, const char* fm, size_t fm_len)
         if (kn >= sizeof cur->key) kn = sizeof cur->key - 1;
         memcpy(cur->key, fm + ls, kn);
         cur->key[kn] = 0;
+        cur->val_off = base + k + 1;
+        cur->val_len = le - (k + 1);
+        cur->src_end = base + le;
 
         size_t vs = k + 1;
         while (vs < le && (fm[vs] == ' ' || fm[vs] == '\t')) vs++;
         block = 0;
         if (vs == le) {
             block = 1;
+            cur->style = 4;
         } else if (fm[vs] == '|' || fm[vs] == '>') {
             block = 2;
+            cur->style = 3;
+        } else if (fm[vs] == '{') {
+            cur->trunc = true;          /* a flow map: show it, don't edit */
+            fm_prop_append(cur, fm + vs, le - vs, false);
         } else if (fm[vs] == '[') {
+            cur->style = 1;
             cur->list = true;
             size_t q = vs + 1, end = le;
             while (end > q && fm[end - 1] != ']') end--;
@@ -2338,7 +2475,32 @@ static void fm_collect_props(App* a, const char* fm, size_t fm_len)
                 if (q < end) q++;
             }
         } else {
+            size_t ve = le;
+            while (ve > vs && (fm[ve - 1] == ' ' || fm[ve - 1] == '\t')) ve--;
+            if (ve - vs >= 2 && (fm[vs] == '"' || fm[vs] == '\'') &&
+                fm[ve - 1] == fm[vs])
+                cur->quote = fm[vs];
             fm_prop_append(cur, fm + vs, le - vs, false);
+        }
+    }
+
+    /* Types: a date-shaped value is a date; an empty one takes the type
+     * Obsidian recorded for its key. */
+    for (int i = 0; i < a->fm_prop_count; ++i) {
+        struct FmProp* p = &a->fm_props[i];
+        if (p->list || p->style == 3) continue;
+        bool t;
+        if (p->val[0]) {
+            if (fm_parse_date(p->val, NULL, NULL, NULL, NULL, NULL, NULL, &t, NULL))
+                p->kind = t ? 2 : 1;
+            else if (!p->quote &&       /* "true" in quotes is text */
+                     (!SDL_strcasecmp(p->val, "true") ||
+                      !SDL_strcasecmp(p->val, "false")))
+                p->kind = 3;
+        } else {
+            int ot = obs_type_of(a, p->key);
+            if (ot == 4) p->list = true;   /* empty list property */
+            else p->kind = (unsigned char)ot;
         }
     }
 }
@@ -2372,7 +2534,7 @@ static void reparse_preview(App* a)
         /* Build a space-separated csv of tag names so the render code can
          * walk it without re-parsing each frame. */
         fm_each_tag(fm, fm_len, fm_tag_to_csv_cb, a);
-        fm_collect_props(a, fm, fm_len);
+        fm_collect_props(a, fm, fm_len, fm_start);
     }
 
     md_doc_parse(a->buf.data + body_start,
@@ -8205,6 +8367,79 @@ static bool fm_key_is(const char* k, const char* want)
     return SDL_strcasecmp(k, want) == 0;
 }
 
+static const char* const FM_MONTHS[12] = {
+    "January", "February", "March", "April", "May", "June", "July",
+    "August", "September", "October", "November", "December"
+};
+
+/* "18 Dec 2026" / "18 Dec 2026, 14:30" for the properties table; an empty
+ * value reads "Pick a date". */
+static void fm_date_display(const char* val, int kind, char* out, size_t cap)
+{
+    int y, m, d, h, mi, se;
+    bool t, sec;
+    if (!val[0]) {
+        snprintf(out, cap, "%s", kind == 2 ? "Pick a date and time" : "Pick a date");
+        return;
+    }
+    if (!fm_parse_date(val, &y, &m, &d, &h, &mi, &se, &t, &sec)) {
+        snprintf(out, cap, "%s", val);
+        return;
+    }
+    if (!t)       snprintf(out, cap, "%d %.3s %d", d, FM_MONTHS[m - 1], y);
+    else if (sec) snprintf(out, cap, "%d %.3s %d, %02d:%02d:%02d",
+                           d, FM_MONTHS[m - 1], y, h, mi, se);
+    else          snprintf(out, cap, "%d %.3s %d, %02d:%02d",
+                           d, FM_MONTHS[m - 1], y, h, mi);
+}
+
+static SDL_Color dp_on_accent(const App* a)
+{
+    int lum = a->fg_link.r * 30 + a->fg_link.g * 59 + a->fg_link.b * 11;
+    return lum > 12000 ? (SDL_Color){ 20, 20, 26, 255 }
+                       : (SDL_Color){ 240, 240, 250, 255 };
+}
+
+#define FM_HIT_TITLE (-2)
+#define FM_HIT_ADD   (-3)
+
+/* Last frame's row rect for `prop`, so its hover fill can be drawn under
+ * the row before the row is measured again. */
+static bool fm_prev_row(const App* a, int prop, SDL_Rect* out)
+{
+    for (int i = 0; i < a->fm_row_prev_count; ++i)
+        if (a->fm_row_prev[i].prop == prop) { *out = a->fm_row_prev[i].rect; return true; }
+    return false;
+}
+
+static void fm_row_hover_fill(App* a, int prop)
+{
+    SDL_Rect r;
+    if (!a->fm_hover_on || a->fm_hover_prop != prop || !fm_prev_row(a, prop, &r))
+        return;
+    SDL_SetRenderDrawColor(a->renderer, a->bg_sidebar_hover.r,
+        a->bg_sidebar_hover.g, a->bg_sidebar_hover.b, 150);
+    fill_rrect(a->renderer, r, 6);
+}
+
+static void fm_row_push(App* a, SDL_Rect rect, SDL_Rect anchor, int prop)
+{
+    if (a->fm_row_count >= (int)(sizeof a->fm_row_hits / sizeof a->fm_row_hits[0]))
+        return;
+    a->fm_row_hits[a->fm_row_count++] = (struct FmRowHit){ rect, anchor, prop };
+}
+
+/* The fm_props index of the property shown as the heading, or -1. */
+static int fm_title_prop(const App* a)
+{
+    int name = -1;
+    for (int i = 0; i < a->fm_prop_count; ++i) {
+        if (fm_key_is(a->fm_props[i].key, "title")) return i;
+        if (name < 0 && fm_key_is(a->fm_props[i].key, "name")) name = i;
+    }
+    return name;
+}
+
 /* Draw the frontmatter properties block at the top of preview: the note's
  * title as a heading, then a two-column table of every other property, the
  * key muted on the left and the value wrapped on the right. List values are
@@ -8237,11 +8472,28 @@ static int render_frontmatter_pill(App* a, int x_left, int y_top, bool draw)
     }
     y += 8;
 
-    /* Title (h2 size). */
+    /* Last frame's rows feed this frame's hover fills (a row's height is
+     * only known after it is drawn); the list is rebuilt below. */
+    if (draw) {
+        memcpy(a->fm_row_prev, a->fm_row_hits, sizeof a->fm_row_prev);
+        a->fm_row_prev_count = a->fm_row_count;
+        a->fm_row_count  = 0;
+        a->fm_chip_count = 0;
+    }
+    #define FM_HOVER(id) do { if (draw) fm_row_hover_fill(a, (id)); } while (0)
+    #define FM_PUSH(r, an, id) do { if (draw) fm_row_push(a, (r), (an), (id)); } while (0)
+
+    /* Title (h2 size); a click edits it. */
     if (a->fm_title[0]) {
         int hw = font_line_height(a->font_h2);
+        int tp = fm_title_prop(a);
+        int th = fm_draw_wrapped(a, a->font_h2, a->fm_title, strlen(a->fm_title),
+                                 xL, xR - xL, y, a->fg_heading, false);
+        SDL_Rect tr = { xL - 6, y - 2, xR - xL + 12, th + 4 };
+        if (tp >= 0) FM_HOVER(FM_HIT_TITLE);
         y += fm_draw_wrapped(a, a->font_h2, a->fm_title, strlen(a->fm_title),
                              xL, xR - xL, y, a->fg_heading, draw);
+        if (tp >= 0) FM_PUSH(tr, tr, FM_HIT_TITLE);
         y += hw / 4;
     }
 
@@ -8259,7 +8511,6 @@ static int render_frontmatter_pill(App* a, int x_left, int y_top, bool draw)
     int vw = xR - xV;
     if (vw < rh * 4) vw = rh * 4;
 
-    if (draw) a->fm_chip_count = 0;
     SDL_Color fg_key = a->fg_muted;
     int chip_h = rh + 2;
     for (int i = 0; i < a->fm_prop_count; ++i) {
@@ -8268,6 +8519,8 @@ static int render_frontmatter_pill(App* a, int x_left, int y_top, bool draw)
         bool is_tags = fm_key_is(p->key, "tags") || fm_key_is(p->key, "tag");
         int row_top = y;
         int vh;
+        SDL_Rect anchor = { xV - 4, y, vw + 4, chip_h };
+        FM_HOVER(i);
 
         if (p->list || is_tags) {
             /* Chips, wrapping onto further rows. Scalar `tags: a b` splits on
@@ -8324,6 +8577,66 @@ static int render_frontmatter_pill(App* a, int x_left, int y_top, bool draw)
             if (!any && draw)
                 font_draw_line(a->font_body, "-", 1, xV,
                                y + font_ascent(a->font_body), a->fg_muted);
+        } else if (p->kind == 1 || p->kind == 2) {
+            /* Date: calendar icon + the date spelled out; a click opens the
+             * picker. Empty dates (typed by types.json) invite a pick. */
+            char shown[64];
+            fm_date_display(p->val, p->kind, shown, sizeof shown);
+            SDL_Color col = p->val[0] ? a->fg : a->fg_muted;
+            int isz = font_line_height(a->font_body) * 3 / 4;
+            int tw  = font_measure(a->font_body, shown, strlen(shown));
+            SDL_Rect hit = { xV - 4, y, isz + 8 + tw + 8, chip_h };
+            if (hit.w > vw + 4) hit.w = vw + 4;
+            if (draw) {
+                if (a->dp.active && a->dp.anchor.y == hit.y &&
+                    a->dp.anchor.x == hit.x)
+                {
+                    SDL_SetRenderDrawColor(a->renderer,
+                        a->bg_sidebar_active.r, a->bg_sidebar_active.g,
+                        a->bg_sidebar_active.b, 200);
+                    fill_rrect(a->renderer, hit, 4);
+                }
+                icon_draw(a->renderer, ICON_CALENDAR, xV,
+                          y + (chip_h - isz) / 2, isz,
+                          p->val[0] ? a->fg_link : a->fg_muted);
+                SDL_Rect clip = { xV, y, vw, chip_h };
+                SDL_Rect sv; SDL_bool hd;
+                fm_clip_push(a, clip, &sv, &hd);
+                font_draw_line(a->font_body, shown, strlen(shown),
+                               xV + isz + 8, y + 1 + font_ascent(a->font_body),
+                               col);
+                fm_clip_pop(a, &sv, hd);
+            }
+            anchor = hit;
+            vh = chip_h;
+        } else if (p->kind == 3) {
+            /* Checkbox: a click flips it. */
+            bool on = !SDL_strcasecmp(p->val, "true");
+            int bs = font_ascent(a->font_body) + 2;
+            SDL_Rect bx = { xV, y + (chip_h - bs) / 2, bs, bs };
+            if (draw) {
+                SDL_SetRenderDrawColor(a->renderer, a->fg_link.r, a->fg_link.g,
+                                       a->fg_link.b, on ? 255 : 0);
+                if (on) fill_rrect(a->renderer, bx, 4);
+                SDL_SetRenderDrawColor(a->renderer,
+                    on ? a->fg_link.r : a->fg_muted.r,
+                    on ? a->fg_link.g : a->fg_muted.g,
+                    on ? a->fg_link.b : a->fg_muted.b, 255);
+                draw_rrect(a->renderer, bx, 4);
+                if (on) {
+                    SDL_Color k = dp_on_accent(a);
+                    SDL_SetRenderDrawColor(a->renderer, k.r, k.g, k.b, 255);
+                    int x0 = bx.x + bs / 4, y0 = bx.y + bs / 2;
+                    int x1 = bx.x + bs * 5 / 12, y1 = bx.y + bs * 3 / 4 - 1;
+                    int x2 = bx.x + bs * 3 / 4 + 1, y2 = bx.y + bs / 4;
+                    for (int t = 0; t < 2; ++t) {
+                        SDL_RenderDrawLine(a->renderer, x0, y0 + t, x1, y1 + t);
+                        SDL_RenderDrawLine(a->renderer, x1, y1 + t, x2, y2 + t);
+                    }
+                }
+            }
+            anchor = (SDL_Rect){ bx.x - 4, y, bs + 8, chip_h };
+            vh = chip_h;
         } else if (p->val[0]) {
             bool url = !strncmp(p->val, "http://", 7) ||
                        !strncmp(p->val, "https://", 8);
@@ -8345,8 +8658,26 @@ static int render_frontmatter_pill(App* a, int x_left, int y_top, bool draw)
                            row_top + 1 + font_ascent(a->font_body), fg_key);
             fm_clip_pop(a, &sv, hd);
         }
-        y = row_top + (vh > chip_h ? vh : chip_h) + pad;
+        int row_h = vh > chip_h ? vh : chip_h;
+        FM_PUSH(((SDL_Rect){ xL - 6, row_top - pad / 2, xR - xL + 12,
+                             row_h + pad }), anchor, i);
+        y = row_top + row_h + pad;
     }
+
+    /* "+ Add property" */
+    {
+        static const char ADD[] = "+ Add property";
+        int aw = font_measure(a->font_body, ADD, sizeof ADD - 1);
+        SDL_Rect ar = { xL - 6, y - pad / 2, aw + 12, chip_h + pad };
+        FM_HOVER(FM_HIT_ADD);
+        if (draw)
+            font_draw_line(a->font_body, ADD, sizeof ADD - 1, xL,
+                           y + 1 + font_ascent(a->font_body), a->fg_muted);
+        FM_PUSH(ar, ar, FM_HIT_ADD);
+        y += chip_h + pad;
+    }
+    #undef FM_HOVER
+    #undef FM_PUSH
 
     /* Bottom divider. */
     y += 4;
@@ -8359,6 +8690,737 @@ static int render_frontmatter_pill(App* a, int x_left, int y_top, bool draw)
     y += 12;
 
     return y - y_top;
+}
+
+/* ---- date picker (frontmatter date properties) -------------------------- */
+
+/* Hover / hit codes besides 0..41 (the day cells, row-major). */
+enum { DP_HIT_NONE = -1, DP_HIT_PREV = 100, DP_HIT_NEXT, DP_HIT_HOUR,
+       DP_HIT_MIN, DP_HIT_TODAY, DP_HIT_CLEAR, DP_HIT_SET };
+
+typedef struct {
+    SDL_Rect box;
+    int pad, cell, lh;
+    SDL_Rect prev, next;          /* month arrows */
+    int title_y;                  /* top of the header row */
+    int wd_y;                     /* top of the weekday labels */
+    int grid_x, grid_y;
+    SDL_Rect hour, minute;        /* time fields (with_time only) */
+    int time_y;
+    SDL_Rect today, clear, set;   /* buttons */
+} DpGeo;
+
+/* 0 = Sunday. */
+static int dp_weekday(int y, int m, int d)
+{
+    static const int t[12] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
+    if (m < 3) y -= 1;
+    return (y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7;
+}
+
+/* Offset of day 1 in a Monday-first grid. */
+static int dp_lead(int y, int m) { return (dp_weekday(y, m, 1) + 6) % 7; }
+
+static void dp_geo(App* a, DpGeo* g)
+{
+    Font* f = a->font_ide;
+    g->lh   = font_line_height(f);
+    g->pad  = 14;
+    g->cell = g->lh + 12;
+    int cw = font_measure(f, "00", 2) + 18;
+    if (cw > g->cell) g->cell = cw;
+    int btn_h = g->lh + 14;
+
+    int w = g->cell * 7 + g->pad * 2;
+    int h = g->pad + g->cell + 4 + g->lh + 6 + g->cell * 6 + 12 +
+            (a->dp.with_time ? g->cell + 12 : 0) + btn_h + g->pad;
+
+    /* Below the clicked value; above it when there's no room; clamped. */
+    SDL_Rect an = a->dp.anchor;
+    int x = an.x, y = an.y + an.h + 6;
+    if (y + h > a->win_h - 8) y = an.y - h - 6;
+    if (y < 8) y = 8;
+    if (x + w > a->win_w - 8) x = a->win_w - 8 - w;
+    if (x < 8) x = 8;
+    g->box = (SDL_Rect){ x, y, w, h };
+
+    int cy = y + g->pad;
+    g->title_y = cy;
+    g->prev = (SDL_Rect){ x + g->pad, cy, g->cell, g->cell };
+    g->next = (SDL_Rect){ x + w - g->pad - g->cell, cy, g->cell, g->cell };
+    cy += g->cell + 4;
+    g->wd_y = cy;
+    cy += g->lh + 6;
+    g->grid_x = x + g->pad;
+    g->grid_y = cy;
+    cy += g->cell * 6 + 12;
+    if (a->dp.with_time) {
+        g->time_y = cy;
+        int fw = font_measure(f, "00", 2) + 20;
+        int lab = font_measure(f, "Time", 4) + 16;
+        int tx = x + g->pad + lab;
+        g->hour   = (SDL_Rect){ tx, cy, fw, g->cell };
+        g->minute = (SDL_Rect){ tx + fw + font_measure(f, ":", 1) + 8, cy,
+                                fw, g->cell };
+        cy += g->cell + 12;
+    }
+    const char* tl = a->dp.with_time ? "Now" : "Today";
+    int bw0 = font_measure(f, tl, strlen(tl)) + 28;
+    int bw1 = font_measure(f, "Clear", 5) + 28;
+    int bw2 = font_measure(f, "Set", 3) + 36;
+    g->today = (SDL_Rect){ x + g->pad, cy, bw0, btn_h };
+    g->clear = (SDL_Rect){ x + g->pad + bw0 + 8, cy, bw1, btn_h };
+    g->set   = (SDL_Rect){ x + w - g->pad - bw2, cy, bw2, btn_h };
+}
+
+static bool dp_in(SDL_Rect r, int x, int y)
+{
+    return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+}
+
+/* What is under (x, y); DP_HIT_NONE inside the card on nothing, and -2
+ * outside the card. */
+static int dp_hit(App* a, int x, int y)
+{
+    DpGeo g = {0}; dp_geo(a, &g);
+    if (!dp_in(g.box, x, y)) return -2;
+    if (dp_in(g.prev, x, y))  return DP_HIT_PREV;
+    if (dp_in(g.next, x, y))  return DP_HIT_NEXT;
+    if (dp_in(g.today, x, y)) return DP_HIT_TODAY;
+    if (dp_in(g.clear, x, y)) return DP_HIT_CLEAR;
+    if (dp_in(g.set, x, y))   return DP_HIT_SET;
+    if (a->dp.with_time) {
+        if (dp_in(g.hour, x, y))   return DP_HIT_HOUR;
+        if (dp_in(g.minute, x, y)) return DP_HIT_MIN;
+    }
+    int gx = x - g.grid_x, gy = y - g.grid_y;
+    if (gx >= 0 && gy >= 0 && gx < g.cell * 7 && gy < g.cell * 6)
+        return (gy / g.cell) * 7 + gx / g.cell;
+    return DP_HIT_NONE;
+}
+
+/* The date in grid cell `i` of the shown month (may spill into the months
+ * either side). */
+static void dp_cell_date(const App* a, int i, int* y, int* m, int* d)
+{
+    int yy = a->dp.year, mm = a->dp.month;
+    int dd = i - dp_lead(yy, mm) + 1;
+    if (dd < 1) {
+        if (--mm < 1) { mm = 12; yy--; }
+        dd += fm_days_in_month(yy, mm);
+    } else if (dd > fm_days_in_month(yy, mm)) {
+        dd -= fm_days_in_month(yy, mm);
+        if (++mm > 12) { mm = 1; yy++; }
+    }
+    *y = yy; *m = mm; *d = dd;
+}
+
+static void dp_show_month(App* a, int delta)
+{
+    int m = a->dp.month - 1 + delta;
+    a->dp.year += m >= 0 ? m / 12 : -((11 - m) / 12);
+    a->dp.month = ((m % 12) + 12) % 12 + 1;
+}
+
+/* Move the selection by `days` (any sign) and bring its month into view. */
+static void dp_move_sel(App* a, int days)
+{
+    int y = a->dp.sel_y, m = a->dp.sel_m, d = a->dp.sel_d + days;
+    while (d < 1) {
+        if (--m < 1) { m = 12; y--; }
+        d += fm_days_in_month(y, m);
+    }
+    while (d > fm_days_in_month(y, m)) {
+        d -= fm_days_in_month(y, m);
+        if (++m > 12) { m = 1; y++; }
+    }
+    a->dp.sel_y = y; a->dp.sel_m = m; a->dp.sel_d = d;
+    a->dp.year = y;  a->dp.month = m;
+}
+
+static void dp_select_today(App* a)
+{
+    time_t now = time(NULL);
+    struct tm* tm = localtime(&now);
+    if (!tm) return;
+    a->dp.sel_y = tm->tm_year + 1900;
+    a->dp.sel_m = tm->tm_mon + 1;
+    a->dp.sel_d = tm->tm_mday;
+    a->dp.year  = a->dp.sel_y;
+    a->dp.month = a->dp.sel_m;
+    if (a->dp.with_time) {
+        a->dp.hour   = tm->tm_hour;
+        a->dp.minute = tm->tm_min;
+        a->dp.second = tm->tm_sec;
+    }
+}
+
+/* Step the focused time field by `delta`, wrapping. */
+static void dp_step_time(App* a, int field, int delta)
+{
+    if (field == 1) a->dp.hour   = ((a->dp.hour + delta) % 24 + 24) % 24;
+    else            a->dp.minute = ((a->dp.minute + delta) % 60 + 60) % 60;
+    a->dp.digits = 0;
+}
+
+static void dp_text_in_cell(App* a, SDL_Rect r, const char* s, SDL_Color c)
+{
+    int w = font_measure(a->font_ide, s, strlen(s));
+    font_draw_line(a->font_ide, s, strlen(s), r.x + (r.w - w) / 2,
+                   row_text_baseline(a->font_ide, r.y, r.h), c);
+}
+
+
+static void render_date_picker(App* a)
+{
+    if (!a->dp.active) return;
+    DpGeo g = {0}; dp_geo(a, &g);
+    overlay_card(a, g.box);
+    Font* f = a->font_ide;
+    int hv = a->dp.hover;
+
+    /* Header: ‹ Month Year › */
+    char title[48];
+    snprintf(title, sizeof title, "%s %d", FM_MONTHS[a->dp.month - 1], a->dp.year);
+    dp_text_in_cell(a, (SDL_Rect){ g.box.x, g.title_y, g.box.w, g.cell },
+                    title, a->fg_heading);
+    SDL_Rect arrows[2] = { g.prev, g.next };
+    for (int i = 0; i < 2; ++i) {
+        if (hv == DP_HIT_PREV + i) {
+            SDL_SetRenderDrawColor(a->renderer, a->bg_sidebar_hover.r,
+                a->bg_sidebar_hover.g, a->bg_sidebar_hover.b, 255);
+            fill_rrect(a->renderer, arrows[i], 6);
+        }
+        int isz = g.lh * 3 / 4;
+        icon_draw(a->renderer, i ? ICON_CHEVRON_RIGHT : ICON_CHEVRON_LEFT,
+                  arrows[i].x + (arrows[i].w - isz) / 2,
+                  arrows[i].y + (arrows[i].h - isz) / 2, isz,
+                  hv == DP_HIT_PREV + i ? a->fg : a->fg_muted);
+    }
+
+    /* Weekday initials, Monday first. */
+    static const char* const WD[7] = { "Mo", "Tu", "We", "Th", "Fr", "Sa", "Su" };
+    for (int c = 0; c < 7; ++c)
+        dp_text_in_cell(a, (SDL_Rect){ g.grid_x + c * g.cell, g.wd_y,
+                                       g.cell, g.lh }, WD[c], a->fg_muted);
+
+    time_t now = time(NULL);
+    struct tm* tm = localtime(&now);
+    int ty = tm ? tm->tm_year + 1900 : 0, tmo = tm ? tm->tm_mon + 1 : 0,
+        td = tm ? tm->tm_mday : 0;
+
+    for (int i = 0; i < 42; ++i) {
+        int y, m, d;
+        dp_cell_date(a, i, &y, &m, &d);
+        SDL_Rect r = { g.grid_x + (i % 7) * g.cell + 2,
+                       g.grid_y + (i / 7) * g.cell + 2,
+                       g.cell - 4, g.cell - 4 };
+        bool sel   = y == a->dp.sel_y && m == a->dp.sel_m && d == a->dp.sel_d;
+        bool today = y == ty && m == tmo && d == td;
+        bool inmon = m == a->dp.month;
+        SDL_Color tc = inmon ? a->fg : a->fg_muted;
+        if (sel) {
+            SDL_SetRenderDrawColor(a->renderer, a->fg_link.r, a->fg_link.g,
+                                   a->fg_link.b, a->dp.focus == 0 ? 255 : 170);
+            fill_rrect(a->renderer, r, 6);
+            tc = dp_on_accent(a);
+        } else if (hv == i) {
+            SDL_SetRenderDrawColor(a->renderer, a->bg_sidebar_hover.r,
+                a->bg_sidebar_hover.g, a->bg_sidebar_hover.b, 255);
+            fill_rrect(a->renderer, r, 6);
+        }
+        if (today && !sel) {
+            SDL_SetRenderDrawColor(a->renderer, a->fg_link.r, a->fg_link.g,
+                                   a->fg_link.b, 255);
+            draw_rrect(a->renderer, r, 6);
+            tc = a->fg_link;
+        }
+        char num[4];
+        snprintf(num, sizeof num, "%d", d);
+        dp_text_in_cell(a, r, num, tc);
+    }
+
+    /* Time: [HH] : [MM] */
+    if (a->dp.with_time) {
+        font_draw_line(f, "Time", 4, g.box.x + g.pad,
+                       row_text_baseline(f, g.time_y, g.cell), a->fg_muted);
+        SDL_Rect fr[2] = { g.hour, g.minute };
+        int val[2] = { a->dp.hour, a->dp.minute };
+        for (int i = 0; i < 2; ++i) {
+            bool foc = a->dp.focus == i + 1;
+            bool hov = hv == DP_HIT_HOUR + i;
+            SDL_Color bg = foc || hov ? a->bg_sidebar_active : a->bg_sidebar_hover;
+            SDL_SetRenderDrawColor(a->renderer, bg.r, bg.g, bg.b, 255);
+            fill_rrect(a->renderer, fr[i], 6);
+            if (foc) {
+                SDL_SetRenderDrawColor(a->renderer, a->fg_link.r, a->fg_link.g,
+                                       a->fg_link.b, 255);
+                draw_rrect(a->renderer, fr[i], 6);
+            }
+            char t[4];
+            snprintf(t, sizeof t, "%02d", val[i]);
+            dp_text_in_cell(a, fr[i], t, foc ? a->fg_link : a->fg);
+        }
+        int cx = g.hour.x + g.hour.w + 4;
+        font_draw_line(f, ":", 1, cx, row_text_baseline(f, g.time_y, g.cell),
+                       a->fg);
+    }
+
+    confirm_btn_paint(a, g.today, a->dp.with_time ? "Now" : "Today", false,
+                      hv == DP_HIT_TODAY);
+    confirm_btn_paint(a, g.clear, "Clear", false, hv == DP_HIT_CLEAR);
+    confirm_btn_paint(a, g.set, "Set", true, hv == DP_HIT_SET);
+}
+
+/* Act on a click (or Enter-equivalent) at hit code `h`. */
+static void dp_click(App* a, int h)
+{
+    if (h == -2)                { a->dp.result = -1; return; }
+    if (h == DP_HIT_PREV)       { dp_show_month(a, -1); return; }
+    if (h == DP_HIT_NEXT)       { dp_show_month(a, +1); return; }
+    if (h == DP_HIT_TODAY)      { dp_select_today(a); a->dp.focus = 0; return; }
+    if (h == DP_HIT_CLEAR)      { a->dp.result = 1; return; }
+    if (h == DP_HIT_SET)        { a->dp.result = 0; return; }
+    if (h == DP_HIT_HOUR || h == DP_HIT_MIN) {
+        a->dp.focus  = h == DP_HIT_HOUR ? 1 : 2;
+        a->dp.digits = 0;
+        return;
+    }
+    if (h >= 0 && h < 42) {
+        int y, m, d;
+        dp_cell_date(a, h, &y, &m, &d);
+        bool same = y == a->dp.sel_y && m == a->dp.sel_m && d == a->dp.sel_d;
+        a->dp.sel_y = y; a->dp.sel_m = m; a->dp.sel_d = d;
+        a->dp.year  = y; a->dp.month = m;
+        a->dp.focus = 0;
+        /* A date-only pick is done on the click; a second click on the
+         * chosen day also confirms a date-time. */
+        if (!a->dp.with_time || same) a->dp.result = 0;
+    }
+}
+
+/* Synchronous picker over a->dp (set up by the caller). Returns -1 when
+ * cancelled, 0 to set the chosen value, 1 to clear it. */
+static int date_picker_modal(App* a)
+{
+    a->dp.active = true;
+    a->dp.result = -2;
+    a->dp.hover  = DP_HIT_NONE;
+    a->dp.focus  = 0;
+    a->dp.digits = 0;
+    int mx = 0, my = 0;
+    ModalPace pace = MODAL_PACE_INIT;
+    while (a->dp.result == -2 && a->running) {
+        SDL_Event e;
+        bool got = SDL_WaitEventTimeout(&e, 16) != 0;
+        if (got) {
+            switch (e.type) {
+            case SDL_QUIT:
+                a->dp.result = -1;
+                g_quit_requested = true;
+                break;
+            case SDL_MOUSEMOTION:
+                mx = e.motion.x; my = e.motion.y;
+                a->dp.hover = dp_hit(a, mx, my);
+                break;
+            case SDL_MOUSEBUTTONDOWN:
+                if (e.button.button == SDL_BUTTON_LEFT)
+                    dp_click(a, dp_hit(a, e.button.x, e.button.y));
+                else
+                    a->dp.result = -1;
+                break;
+            case SDL_MOUSEWHEEL: {
+                int dy = e.wheel.y;
+                if (e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) dy = -dy;
+                if (!dy) break;
+                int h = dp_hit(a, mx, my);
+                if (h == DP_HIT_HOUR || h == DP_HIT_MIN)
+                    dp_step_time(a, h == DP_HIT_HOUR ? 1 : 2, dy > 0 ? 1 : -1);
+                else if (h != -2)
+                    dp_show_month(a, dy > 0 ? -1 : 1);
+                break;
+            }
+            case SDL_KEYDOWN: {
+                SDL_Keycode k = e.key.keysym.sym;
+                int foc = a->dp.focus;
+                if (k == SDLK_ESCAPE) a->dp.result = -1;
+                else if (k == SDLK_RETURN || k == SDLK_KP_ENTER) a->dp.result = 0;
+                else if (k == SDLK_TAB) {
+                    int n = a->dp.with_time ? 3 : 1;
+                    bool back = (SDL_GetModState() & KMOD_SHIFT) != 0;
+                    a->dp.focus = (foc + (back ? n - 1 : 1)) % n;
+                    a->dp.digits = 0;
+                }
+                else if (k == SDLK_PAGEUP || k == SDLK_PAGEDOWN) {
+                    /* Same day, one month over (clamped to its length). */
+                    a->dp.year  = a->dp.sel_y;
+                    a->dp.month = a->dp.sel_m;
+                    dp_show_month(a, k == SDLK_PAGEUP ? -1 : 1);
+                    int dim = fm_days_in_month(a->dp.year, a->dp.month);
+                    a->dp.sel_y = a->dp.year;
+                    a->dp.sel_m = a->dp.month;
+                    if (a->dp.sel_d > dim) a->dp.sel_d = dim;
+                }
+                else if (foc == 0 && k == SDLK_LEFT)  dp_move_sel(a, -1);
+                else if (foc == 0 && k == SDLK_RIGHT) dp_move_sel(a, +1);
+                else if (foc == 0 && k == SDLK_UP)    dp_move_sel(a, -7);
+                else if (foc == 0 && k == SDLK_DOWN)  dp_move_sel(a, +7);
+                else if (foc && k == SDLK_UP)    dp_step_time(a, foc, +1);
+                else if (foc && k == SDLK_DOWN)  dp_step_time(a, foc, -1);
+                else if (foc && k == SDLK_LEFT)  { a->dp.focus = 1; a->dp.digits = 0; }
+                else if (foc && k == SDLK_RIGHT) { a->dp.focus = 2; a->dp.digits = 0; }
+                else if (foc && ((k >= SDLK_0 && k <= SDLK_9) ||
+                                 (k >= SDLK_KP_1 && k <= SDLK_KP_0))) {
+                    int dgt = k >= SDLK_0 && k <= SDLK_9 ? (int)(k - SDLK_0)
+                            : k == SDLK_KP_0 ? 0 : (int)(k - SDLK_KP_1) + 1;
+                    int* v = foc == 1 ? &a->dp.hour : &a->dp.minute;
+                    int max = foc == 1 ? 23 : 59;
+                    int nv = a->dp.digits == 1 ? *v * 10 + dgt : dgt;
+                    if (nv > max) nv = dgt;
+                    *v = nv;
+                    a->dp.digits = a->dp.digits == 1 ? 0 : 1;
+                    /* Two digits into the hour move on to the minutes. */
+                    if (a->dp.digits == 0 && foc == 1) a->dp.focus = 2;
+                }
+                else if (k == SDLK_t && foc == 0) dp_select_today(a);
+                else if (k == SDLK_DELETE || k == SDLK_BACKSPACE) {
+                    if (foc == 0) a->dp.result = 1;
+                }
+                break;
+            }
+            }
+        }
+        modal_frame(a, &pace, got);
+    }
+    a->dp.active = false;
+    return a->dp.result;
+}
+
+static void fm_replace_range(App* a, size_t lo, size_t hi,
+                             const char* text, size_t nl);
+static bool fm_prop_in_place(const App* a, const struct FmProp* p);
+
+/* Open the picker on date property `pi` (its value drawn at `anchor`) and
+ * write the choice back into that line of the frontmatter, as one undo
+ * step. Only the value's bytes change; the key, line ending and the rest
+ * of the YAML are untouched. */
+static void fm_date_edit(App* a, int pi, SDL_Rect anchor)
+{
+    if (pi < 0 || pi >= a->fm_prop_count) return;
+    struct FmProp p = a->fm_props[pi];
+    if (p.kind != 1 && p.kind != 2) return;
+    if (!fm_prop_in_place(a, &p)) return;
+
+    memset(&a->dp, 0, sizeof a->dp);
+    a->dp.anchor = anchor;
+    int y, m, d, h, mi, se;
+    bool t = p.kind == 2, sec = false;
+    if (p.val[0] && fm_parse_date(p.val, &y, &m, &d, &h, &mi, &se, &t, &sec)) {
+        a->dp.with_time   = t;
+        a->dp.has_seconds = sec;
+        a->dp.sel_y = y; a->dp.sel_m = m; a->dp.sel_d = d;
+        a->dp.year  = y; a->dp.month = m;
+        a->dp.hour = h; a->dp.minute = mi; a->dp.second = se;
+    } else {
+        a->dp.with_time = p.kind == 2;
+        dp_select_today(a);
+        if (a->dp.with_time) a->dp.second = 0;
+    }
+
+    int r = date_picker_modal(a);
+    app_render(a);
+    if (r < 0) return;
+
+    char nv[40] = "";
+    if (r == 0) {
+        int n = snprintf(nv, sizeof nv, " %04d-%02d-%02d",
+                         a->dp.sel_y, a->dp.sel_m, a->dp.sel_d);
+        if (a->dp.with_time) {
+            /* Keep the separator the note already used. */
+            char sep = 'T';
+            if (p.val[0] && strlen(p.val) > 10) sep = p.val[10];
+            n += snprintf(nv + n, sizeof nv - (size_t)n, "%c%02d:%02d",
+                          sep, a->dp.hour, a->dp.minute);
+            if (a->dp.has_seconds)
+                snprintf(nv + n, sizeof nv - (size_t)n, ":%02d", a->dp.second);
+        }
+    }
+    /* Unchanged (even if the note quoted it): leave the bytes alone. */
+    if (!strcmp(nv[0] ? nv + 1 : nv, p.val)) return;
+    if (!fm_prop_in_place(a, &p)) return;
+    fm_replace_range(a, p.val_off, p.src_end, nv, strlen(nv));
+}
+
+/* Replace buf.data[lo, hi) with `text` as one undo step, keep the caret
+ * and selection where they were (shifted past the edit), and re-render. */
+static void fm_replace_range(App* a, size_t lo, size_t hi,
+                             const char* text, size_t nl)
+{
+    Buffer* b = &a->buf;
+    if (lo > hi || hi > b->len) return;
+    size_t cur = b->cursor;
+    long   anc = b->sel_anchor;
+    buffer_undo_break(b);
+    buffer_group_begin(b);
+    buffer_set_cursor(b, lo, false);
+    if (hi > lo) { buffer_set_cursor(b, hi, true); buffer_delete_selection(b); }
+    if (nl) buffer_insert(b, text, nl);
+    buffer_group_end(b);
+    buffer_undo_break(b);
+
+    long shift = (long)nl - (long)(hi - lo);
+    if (cur >= hi) cur = (size_t)((long)cur + shift);
+    else if (cur > lo) cur = lo;
+    buffer_set_cursor(b, cur, false);
+    if (anc >= 0) {
+        if ((size_t)anc >= hi) anc += shift;
+        else if ((size_t)anc > lo) anc = (long)lo;
+        b->sel_anchor = anc;
+    }
+    reparse_preview(a);
+    update_window_title(a);
+}
+
+/* Is property `p` still where the last parse saw it? (Its key starts the
+ * line its value is on.) Guards every rewrite against a stale table. */
+static bool fm_prop_in_place(const App* a, const struct FmProp* p)
+{
+    const Buffer* b = &a->buf;
+    if (p->val_off == 0 || p->val_off + p->val_len > b->len ||
+        p->src_end > b->len || p->src_end < p->val_off + p->val_len ||
+        b->data[p->val_off - 1] != ':') return false;
+    size_t ls = p->val_off - 1;
+    while (ls > 0 && b->data[ls - 1] != '\n') ls--;
+    size_t kn = strlen(p->key);
+    return ls + kn < p->val_off && !memcmp(b->data + ls, p->key, kn);
+}
+
+/* The line break the frontmatter uses at `at` (the end of a line). */
+static const char* fm_eol_at(const App* a, size_t at)
+{
+    return at < a->buf.len && a->buf.data[at] == '\r' ? "\r\n" : "\n";
+}
+
+/* Must this scalar be quoted to read back as the same string? `flow`: it
+ * sits inside `[...]`, where commas and brackets matter too. */
+static bool fm_needs_quote(const char* s, bool flow)
+{
+    size_t n = strlen(s);
+    if (!n) return false;
+    if (strchr("[]{}#&*!|>'\"%@`,", s[0])) return true;
+    if ((s[0] == '-' || s[0] == '?' || s[0] == ':') && (n == 1 || s[1] == ' '))
+        return true;
+    if (s[0] == ' ' || s[n - 1] == ' ' || s[n - 1] == ':') return true;
+    if (strstr(s, ": ") || strstr(s, " #")) return true;
+    if (flow && strpbrk(s, ",[]{}")) return true;
+    return false;
+}
+
+/* Append `s` to out (capacity cap, NUL-kept), quoted with `q` if q != 0. */
+static size_t fm_put_scalar(char* out, size_t cap, size_t n,
+                            const char* s, char q)
+{
+    #define PUT(c) do { if (n + 1 < cap) out[n++] = (c); } while (0)
+    if (q) PUT(q);
+    for (const char* c = s; *c; ++c) {
+        if (q == '"' && (*c == '"' || *c == '\\')) PUT('\\');
+        if (q == '\'' && *c == '\'') PUT('\'');
+        PUT(*c);
+    }
+    if (q) PUT(q);
+    #undef PUT
+    if (cap) out[n < cap ? n : cap - 1] = 0;
+    return n;
+}
+
+static void fm_set_scalar(App* a, const struct FmProp* p, const char* nv)
+{
+    char out[1200];
+    size_t n = 0;
+    if (*nv) {
+        char q = p->quote ? p->quote : (fm_needs_quote(nv, false) ? '"' : 0);
+        out[n++] = ' ';
+        n = fm_put_scalar(out, sizeof out, n, nv, q);
+    }
+    out[n] = 0;
+    fm_replace_range(a, p->val_off, p->src_end, out, n);
+}
+
+static bool fm_is_tags_key(const char* k)
+{
+    return fm_key_is(k, "tags") || fm_key_is(k, "tag");
+}
+
+/* Rewrite a list property from comma-separated `csv`, in the style the
+ * note already uses: `[a, b]` stays inline, everything else becomes
+ * `- item` lines (what Obsidian writes). */
+static void fm_set_list(App* a, const struct FmProp* p, const char* csv)
+{
+    bool flow = p->style == 1;
+    const char* eol = fm_eol_at(a, p->src_end);
+    const char* ind = p->style == 2 ? p->indent : "  ";
+    char out[2400];
+    size_t n = 0;
+    int items = 0;
+    if (flow) n = fm_put_scalar(out, sizeof out, n, " [", 0);
+    const char* s = csv;
+    while (*s) {
+        const char* e = strchr(s, ',');
+        if (!e) e = s + strlen(s);
+        char item[512];
+        while (s < e && (*s == ' ' || *s == '\t')) s++;
+        size_t il = (size_t)(e - s);
+        while (il > 0 && (s[il - 1] == ' ' || s[il - 1] == '\t')) il--;
+        if (fm_is_tags_key(p->key))
+            while (il > 0 && *s == '#') { s++; il--; }
+        if (il >= sizeof item) il = sizeof item - 1;
+        memcpy(item, s, il);
+        item[il] = 0;
+        if (il) {
+            char q = fm_needs_quote(item, flow) ? '"' : 0;
+            if (flow) {
+                if (items) n = fm_put_scalar(out, sizeof out, n, ", ", 0);
+            } else {
+                n = fm_put_scalar(out, sizeof out, n, eol, 0);
+                n = fm_put_scalar(out, sizeof out, n, ind, 0);
+                n = fm_put_scalar(out, sizeof out, n, "- ", 0);
+            }
+            n = fm_put_scalar(out, sizeof out, n, item, q);
+            items++;
+        }
+        s = *e ? e + 1 : e;
+    }
+    if (flow) {
+        if (items) n = fm_put_scalar(out, sizeof out, n, "]", 0);
+        else       n = 0;                    /* `key:` with nothing left */
+    }
+    out[n < sizeof out ? n : sizeof out - 1] = 0;
+    fm_replace_range(a, p->val_off, p->src_end, out, strlen(out));
+}
+
+/* Click on a property row (or its key / value): open the right editor. */
+static void fm_prop_edit(App* a, int pi, SDL_Rect anchor)
+{
+    if (pi < 0 || pi >= a->fm_prop_count) return;
+    struct FmProp p = a->fm_props[pi];
+    if (!fm_prop_in_place(a, &p)) return;
+    if (p.trunc || p.style == 3) {
+        app_notify(a, "this property spans several lines -- edit it in the editor (Ctrl+E)");
+        return;
+    }
+    if (p.kind == 1 || p.kind == 2) { fm_date_edit(a, pi, anchor); return; }
+    if (p.kind == 3) {
+        fm_set_scalar(a, &p, SDL_strcasecmp(p.val, "true") ? "true" : "false");
+        return;
+    }
+    bool is_list = p.list || (fm_is_tags_key(p.key) && p.val[0]);
+    char cur[1024];
+    if (is_list) {
+        size_t n = 0;
+        cur[0] = 0;
+        char sep = p.list ? '\x1f' : ' ';
+        for (const char* s = p.val; *s; ) {
+            const char* e = strchr(s, sep);
+            if (!e) e = s + strlen(s);
+            if (e > s)
+                n += (size_t)snprintf(cur + n, n < sizeof cur ? sizeof cur - n : 0,
+                                      "%s%.*s", n ? ", " : "", (int)(e - s), s);
+            if (n >= sizeof cur) break;
+            s = *e ? e + 1 : e;
+        }
+    } else {
+        snprintf(cur, sizeof cur, "%s", p.val);
+    }
+    char title[96], nv[1024];
+    snprintf(title, sizeof title, "%s", p.key);
+    if (!app_prompt_modal(a, title,
+                          is_list ? "Separate items with commas." : NULL,
+                          cur, nv, sizeof nv, NULL))
+        return;
+    if (!strcmp(nv, cur)) return;
+    /* Another edit may have landed while the prompt was up. */
+    if (pi >= a->fm_prop_count) return;
+    p = a->fm_props[pi];
+    if (!fm_prop_in_place(a, &p)) return;
+    if (is_list) fm_set_list(a, &p, nv);
+    else         fm_set_scalar(a, &p, nv);
+}
+
+/* Right-click on a property row: remove its lines after a confirm. */
+static void fm_prop_remove(App* a, int pi)
+{
+    if (pi < 0 || pi >= a->fm_prop_count) return;
+    struct FmProp p = a->fm_props[pi];
+    if (!fm_prop_in_place(a, &p)) return;
+    char msg[160];
+    snprintf(msg, sizeof msg, "Remove \"%s\" from this note's properties?", p.key);
+    if (!confirm_action(a, "Remove property", msg, "Remove", "Cancel")) return;
+    p = a->fm_props[pi];
+    if (!fm_prop_in_place(a, &p)) return;
+    size_t ls = p.val_off - 1;
+    while (ls > 0 && a->buf.data[ls - 1] != '\n') ls--;
+    size_t le = p.src_end;
+    if (le < a->buf.len && a->buf.data[le] == '\r') le++;
+    if (le < a->buf.len && a->buf.data[le] == '\n') le++;
+    fm_replace_range(a, ls, le, "", 0);
+}
+
+/* "+ Add property": ask for a name, add `name:` at the end of the
+ * frontmatter, then edit its value. An existing name just edits that. */
+static void fm_prop_add(App* a, SDL_Rect anchor)
+{
+    char name[64];
+    if (!app_prompt_modal(a, "Add property", "Property name", "",
+                          name, sizeof name, NULL)) return;
+    char* k = name;
+    while (*k == ' ' || *k == '\t') k++;
+    size_t kn = strlen(k);
+    while (kn > 0 && (k[kn - 1] == ' ' || k[kn - 1] == '\t')) k[--kn] = 0;
+    if (!kn) return;
+    if (strpbrk(k, ":#\r\n") || strchr("-[]{}&*!|>'\"%@`?,", k[0])) {
+        app_notify(a, "a property name can't contain ':' or '#' or start with a symbol");
+        return;
+    }
+    for (int i = 0; i < a->fm_prop_count; ++i)
+        if (!strcmp(a->fm_props[i].key, k)) { fm_prop_edit(a, i, anchor); return; }
+
+    size_t fs, fe, bs;
+    if (!frontmatter_scan(a->buf.data, a->buf.len, &fs, &fe, &bs)) return;
+    const char* eol = fe > 0 && fe >= 2 && a->buf.data[fe - 2] == '\r' ? "\r\n" : "\n";
+    char line[96];
+    int n = snprintf(line, sizeof line, "%s:%s", k, eol);
+    fm_replace_range(a, fe, fe, line, (size_t)n);
+    for (int i = 0; i < a->fm_prop_count; ++i)
+        if (!strcmp(a->fm_props[i].key, k)) {
+            /* A date / checkbox type from types.json needs no prompt. */
+            if (a->fm_props[i].kind == 3) return;
+            fm_prop_edit(a, i, anchor);
+            return;
+        }
+}
+
+/* A click landed on properties-table row `h`. */
+static void fm_row_click(App* a, const struct FmRowHit* h)
+{
+    struct FmRowHit hit = *h;          /* the list is rebuilt by renders */
+    if (hit.prop == FM_HIT_ADD)   { fm_prop_add(a, hit.anchor); return; }
+    if (hit.prop == FM_HIT_TITLE) {
+        int tp = fm_title_prop(a);
+        if (tp >= 0) fm_prop_edit(a, tp, hit.anchor);
+        return;
+    }
+    fm_prop_edit(a, hit.prop, hit.anchor);
+}
+
+/* The properties-table row under (x, y), or NULL. */
+static const struct FmRowHit* fm_row_at(const App* a, int x, int y)
+{
+    for (int i = 0; i < a->fm_row_count; ++i) {
+        const SDL_Rect* r = &a->fm_row_hits[i].rect;
+        if (x >= r->x && x < r->x + r->w && y >= r->y && y < r->y + r->h)
+            return &a->fm_row_hits[i];
+    }
+    return NULL;
 }
 
 /* ---- wide-table horizontal scroll (preview) ---------------------------- */
@@ -21162,6 +22224,7 @@ static void app_render(App* a)
     render_prompt_modal(a);
     render_confirm_modal(a);
     render_eol_picker(a);
+    render_date_picker(a);
     if (knit) theme_set(a, &wool);
 
     /* Themed window frame on top of everything (accent-highlighted while
@@ -25628,6 +26691,20 @@ static void app_event(App* a, const SDL_Event* e)
              * render_chrome (close enough; chrome doesn't reflow per-tick). */
             a->crumb_hover = -1;
             int mx = e->motion.x, my = e->motion.y;
+            {
+                /* Properties-table row hover (preview side only). */
+                const struct FmRowHit* rh = NULL;
+                if (!a->edit_mode ||
+                    (a->split_preview && mx > split_divider_x(a)))
+                    rh = fm_row_at(a, mx, my);
+                bool on = rh != NULL;
+                int  pr = rh ? rh->prop : 0;
+                if (on != a->fm_hover_on || pr != a->fm_hover_prop) {
+                    a->fm_hover_on   = on;
+                    a->fm_hover_prop = pr;
+                    g_redraw = true;
+                }
+            }
             const SDL_Rect* cv = &a->crumb_rect_vault;
             const SDL_Rect* ct = &a->crumb_rect_title;
             if (ui_blocked) { /* nothing behind an overlay lights up */ }
@@ -26615,6 +27692,14 @@ static void app_event(App* a, const SDL_Event* e)
                            e->button.y >= chrome_bar_h(a)) {
                     int idx = sidebar_item_at(a, e->button.x, e->button.y);
                     ctx_menu_open(a, e->button.x, e->button.y, idx);
+                } else if ((!a->edit_mode ||
+                            (a->split_preview &&
+                             e->button.x > split_divider_x(a))) &&
+                           fm_row_at(a, e->button.x, e->button.y) &&
+                           fm_row_at(a, e->button.x, e->button.y)->prop >= 0) {
+                    /* Right-click on a property row: remove it. */
+                    ctx_menu_close(a);
+                    fm_prop_remove(a, fm_row_at(a, e->button.x, e->button.y)->prop);
                 } else if (a->edit_mode &&
                            e->button.x >= doc_x_left(a) &&
                            e->button.x <  doc_x_right(a)) {
@@ -26757,9 +27842,9 @@ static void app_event(App* a, const SDL_Event* e)
                            (!a->edit_mode ||
                             (a->split_preview &&
                              e->button.x > split_divider_x(a)))) {
+                    int chip_clicked = 0;
                     /* Frontmatter chip click → vault-search for that tag.
                      * Hit-tested first because chips sit above the doc text. */
-                    int chip_clicked = 0;
                     for (int ci = 0; ci < a->fm_chip_count; ++ci) {
                         struct FmChip* h = &a->fm_chip_hits[ci];
                         if (e->button.x >= h->rect.x &&
@@ -26778,6 +27863,13 @@ static void app_event(App* a, const SDL_Event* e)
                         }
                     }
                     if (chip_clicked) break;
+                    /* Anywhere else on a property row: edit it (date
+                     * picker, checkbox flip, or a text / list prompt). */
+                    {
+                        const struct FmRowHit* rh =
+                            fm_row_at(a, e->button.x, e->button.y);
+                        if (rh) { fm_row_click(a, rh); break; }
+                    }
                     /* Table / code-block "Copy" buttons. */
                     for (size_t ci = 0; ci < a->pcopy_count; ++ci) {
                         const struct PreviewCopyBtn* cb = &a->pcopy_btns[ci];

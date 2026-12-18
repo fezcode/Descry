@@ -211,6 +211,14 @@ static const IconSrc SRC[ICON_COUNT] = {
         "<path d='M5 8h14v4a7 7 0 0 1-14 0V8z' fill='white'/>"
         "<line x1='12' y1='19' x2='12' y2='22'/>"
         SVG_END, NULL },
+
+    /* CALENDAR — a page with two binder rings and a header rule. */
+    [ICON_CALENDAR] = { SVG24
+        "<rect x='3' y='4' width='18' height='18' rx='2' ry='2'/>"
+        "<line x1='16' y1='2' x2='16' y2='6'/>"
+        "<line x1='8' y1='2' x2='8' y2='6'/>"
+        "<line x1='3' y1='10' x2='21' y2='10'/>"
+        SVG_END, NULL },
 };
 
 /* Below this many device pixels a stroke is widened to the floor, so tiny

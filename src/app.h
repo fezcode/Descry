@@ -703,8 +703,55 @@ typedef struct {
         char key[48];
         char val[512];
         bool list;
+        /* 0 = text, 1 = date (YYYY-MM-DD), 2 = date and time. Set from the
+         * value's shape, or for an empty value from the vault's
+         * .obsidian/types.json. */
+        unsigned char kind;
+        /* Where the raw value sits in buf.data: from just after the ':'
+         * to the end of the line, so an edit can rewrite it. src_end is
+         * the end of the property's last line (its `- item` or block
+         * scalar lines included), before the line break. */
+        size_t   val_off, val_len, src_end;
+        /* 0 inline scalar, 1 flow list `[a, b]`, 2 block list `- a`,
+         * 3 block scalar `|` / `>`, 4 nothing after the ':' */
+        unsigned char style;
+        char     quote;            /* the scalar's quote char, or 0 */
+        char     indent[8];        /* what precedes `-` in a block list */
+        bool     trunc;            /* val is cut short: not editable here */
     }        fm_props[24];
     int      fm_prop_count;
+
+    /* The vault's .obsidian/types.json (Obsidian's property types), read
+     * once per vault scan. NULL when there is none. */
+    char*    obs_types;
+    unsigned obs_types_gen;
+    bool     obs_types_valid;
+
+    /* Clickable rows of the properties table (rebuilt per frame): `rect`
+     * is the whole row, `anchor` the value (where a popup opens). prop is
+     * an index into fm_props, FM_HIT_TITLE or FM_HIT_ADD. */
+    struct FmRowHit {
+        SDL_Rect rect, anchor;
+        int      prop;
+    }        fm_row_hits[28], fm_row_prev[28];
+    int      fm_row_count, fm_row_prev_count;
+    bool     fm_hover_on;          /* the mouse is over row fm_hover_prop */
+    int      fm_hover_prop;
+
+    /* Date picker popup state (open only while date_picker_modal runs). */
+    struct DatePick {
+        bool     active;
+        bool     with_time;
+        int      year, month;      /* month shown, 1..12 */
+        int      sel_y, sel_m, sel_d;
+        int      hour, minute, second;
+        bool     has_seconds;
+        int      focus;            /* 0 = days, 1 = hour, 2 = minute */
+        int      digits;           /* digits typed into the time field */
+        int      hover;            /* see DP_HIT_* in main.c */
+        int      result;           /* -2 open, -1 cancel, 0 set, 1 clear */
+        SDL_Rect anchor;           /* the value that was clicked */
+    }        dp;
 
     /* Frontmatter `aliases` of every note in the vault, so `[[alias]]`
      * resolves like Obsidian's. Built on first need; dropped when the vault

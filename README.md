@@ -44,7 +44,16 @@ preview rendering, plugin host — without the Electron tax.
   offers to create it. `[text](#heading)` jumps to the heading.
   `==highlight==` marks text, `%%comments%%` are hidden, and callouts
   (`> [!note] Title`, `[!warning]-` to start folded, click the title to
-  fold) render as coloured boxes. Frontmatter shows as a properties table.
+  fold) render as coloured boxes.
+- **Editable properties** — frontmatter shows as a properties table you
+  can edit from the preview, like Obsidian's. Dates (`2026-12-18`,
+  `2026-12-18T14:30`) open a calendar picker, `true` / `false` are
+  checkboxes, lists (tags, aliases, `[a, b]` or `- a` lines) and text
+  open an edit box; click the title to rename it, **+ Add property** to
+  add one, right-click a row to remove it. Empty properties take their
+  type from `.obsidian/types.json`. Each edit rewrites only that
+  property's lines, keeps the note's list style, quoting and line
+  endings, and is one undo step.
 - **Tags** `#tag` are the vault's other relation: where `[[…]]` points
   at one file, `#…` names a subject any number of notes can share.
   Highlighted in both edit and preview, clickable in preview to search

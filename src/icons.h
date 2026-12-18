@@ -44,6 +44,8 @@ typedef enum {
     ICON_OUTLINE_FILLED,
     ICON_SPLIT_FILLED,
     ICON_PLUGIN_FILLED,
+    /* Date property in the preview's properties table. */
+    ICON_CALENDAR,
     ICON_COUNT,
 } IconId;
 
