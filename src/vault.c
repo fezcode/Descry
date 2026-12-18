@@ -175,6 +175,7 @@ int vault_scan(Vault* v, const char* dir)
     }
     v->count = 0;
     v->selected = -1;
+    v->gen++;
     /* Callers routinely rescan with `dir == v->dir`; copy before freeing or
      * strdup reads freed memory and the vault "changes" to garbage. */
     char* new_dir = strdup(dir);

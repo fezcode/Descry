@@ -38,6 +38,13 @@ preview rendering, plugin host — without the Electron tax.
   one. Typing `[[` opens an auto-complete list of every note, each row
   showing its path relative to the vault root so two notes called
   "index" stay distinguishable.
+- **Obsidian reading view** — `[[note|alias]]`, `[[note#Heading]]`,
+  `[[#Heading]]` and `[[folder/note]]` show just their text; frontmatter
+  `aliases` resolve too, and clicking a link to a note that doesn't exist
+  offers to create it. `[text](#heading)` jumps to the heading.
+  `==highlight==` marks text, `%%comments%%` are hidden, and callouts
+  (`> [!note] Title`, `[!warning]-` to start folded, click the title to
+  fold) render as coloured boxes. Frontmatter shows as a properties table.
 - **Tags** `#tag` are the vault's other relation: where `[[…]]` points
   at one file, `#…` names a subject any number of notes can share.
   Highlighted in both edit and preview, clickable in preview to search

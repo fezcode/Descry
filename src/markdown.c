@@ -756,38 +756,420 @@ static int cb_text(MD_TEXTTYPE t, const MD_CHAR* text, MD_SIZE size, void* ud)
     return 0;
 }
 
-/* Post-parse pass: scan rendered text for Obsidian-style `[[wiki links]]`,
- * mark their bytes with STYLE_LINK, and record their positions so click
- * navigation can resolve them later. */
-static void wikis_post(MdDoc* d)
+/* ------------------------------------------------------------------------
+ * Obsidian reading-view pass.
+ *
+ * md4c hands us CommonMark; Obsidian's own syntax arrives as plain text and
+ * is finished here, once per parse, so the per-frame renderer never sees it:
+ *
+ *   [[note]]  [[note|alias]]  [[#Heading]]   brackets / target hidden
+ *   ==text==                                  STYLE_HIGHLIGHT, markers hidden
+ *   %%comment%%  (inline or across lines)     hidden
+ *   > [!kind] Title                           callout block (MdLine.callout)
+ *
+ * Every pass only records byte ranges to remove ("cuts"); one compaction at
+ * the end shifts data/style/src_map and remaps every stored offset. Linear
+ * in the document, and nothing is allocated when a note uses none of it.
+ * ---------------------------------------------------------------------- */
+
+typedef struct { size_t at, n; } Cut;
+typedef struct { Cut* v; size_t n, cap; size_t* cum; } Cuts;
+
+static void cuts_add(Cuts* c, size_t at, size_t n)
 {
-    if (!d->data) return;
-    for (size_t i = 0; i + 1 < d->len; ++i) {
-        if (d->data[i] != '[' || d->data[i+1] != '[') continue;
-        size_t end = i + 2;
-        while (end + 1 < d->len &&
-               !(d->data[end] == ']' && d->data[end+1] == ']')) {
-            if (d->data[end] == '\n') break;     /* don't span line breaks */
-            end++;
-        }
-        if (end + 1 >= d->len ||
-            !(d->data[end] == ']' && d->data[end+1] == ']')) continue;
+    if (n == 0) return;
+    if (c->n == c->cap) {
+        size_t nc = c->cap ? c->cap * 2 : 32;
+        Cut* nv = realloc(c->v, nc * sizeof *nv);
+        if (!nv) return;
+        c->v = nv; c->cap = nc;
+    }
+    c->v[c->n++] = (Cut){ at, n };
+}
 
-        for (size_t k = i; k < end + 2; ++k) d->style[k] |= STYLE_LINK;
+static int cut_cmp(const void* x, const void* y)
+{
+    const Cut* a = x; const Cut* b = y;
+    return a->at < b->at ? -1 : a->at > b->at ? 1 : 0;
+}
 
-        if (d->wiki_count >= d->wiki_cap) {
-            d->wiki_cap = d->wiki_cap ? d->wiki_cap * 2 : 8;
-            d->wikis = realloc(d->wikis, d->wiki_cap * sizeof(MdWiki));
+/* Sort, merge overlapping / touching cuts, and build the prefix sums the
+ * remap needs. */
+static int cuts_finish(Cuts* c)
+{
+    if (c->n == 0) return 1;
+    qsort(c->v, c->n, sizeof *c->v, cut_cmp);
+    size_t o = 0;
+    for (size_t i = 0; i < c->n; ++i) {
+        if (o > 0 && c->v[i].at <= c->v[o - 1].at + c->v[o - 1].n) {
+            size_t e = c->v[i].at + c->v[i].n;
+            size_t pe = c->v[o - 1].at + c->v[o - 1].n;
+            if (e > pe) c->v[o - 1].n = e - c->v[o - 1].at;
+        } else {
+            c->v[o++] = c->v[i];
         }
-        d->wikis[d->wiki_count++] = (MdWiki){
-            .start      = i,
-            .end        = end + 2,
-            .name_start = i + 2,
-            .name_len   = end - (i + 2),
-        };
-        i = end + 1;
+    }
+    c->n = o;
+    c->cum = malloc((c->n + 1) * sizeof *c->cum);
+    if (!c->cum) return 0;
+    c->cum[0] = 0;
+    for (size_t i = 0; i < c->n; ++i) c->cum[i + 1] = c->cum[i] + c->v[i].n;
+    return 1;
+}
+
+/* New offset of old offset `off`. An offset inside a cut lands on the cut's
+ * start, so a range end that falls in a cut still closes the range. */
+static size_t cuts_map(const Cuts* c, size_t off)
+{
+    size_t lo = 0, hi = c->n;              /* first cut with at >= off */
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (c->v[mid].at < off) lo = mid + 1; else hi = mid;
+    }
+    if (lo == 0) return off;
+    const Cut* k = &c->v[lo - 1];
+    size_t into = off - k->at;
+    return off - c->cum[lo - 1] - (into < k->n ? into : k->n);
+}
+
+static void cuts_apply(MdDoc* d, const Cuts* c)
+{
+    size_t w = 0, ci = 0;
+    for (size_t r = 0; r < d->len; ) {
+        if (ci < c->n && r == c->v[ci].at) { r += c->v[ci].n; ci++; continue; }
+        d->data[w]    = d->data[r];
+        d->style[w]   = d->style[r];
+        d->src_map[w] = d->src_map[r];
+        w++; r++;
+    }
+    d->len = w;
+    d->data[w] = 0;
+
+    for (size_t i = 0; i < d->line_count; ++i) {
+        MdLine* l = &d->lines[i];
+        size_t s = cuts_map(c, l->start), e = cuts_map(c, l->start + l->len);
+        l->start = s;
+        l->len   = e - s;
+    }
+    for (size_t i = 0; i < d->wiki_count; ++i) {
+        MdWiki* k = &d->wikis[i];
+        size_t ns = cuts_map(c, k->name_start);
+        size_t ne = cuts_map(c, k->name_start + k->name_len);
+        k->start      = ns;
+        k->end        = ne;
+        k->name_start = ns;
+        k->name_len   = ne - ns;
+    }
+    for (size_t i = 0; i < d->link_count; ++i) {
+        d->links[i].start = cuts_map(c, d->links[i].start);
+        d->links[i].end   = cuts_map(c, d->links[i].end);
     }
 }
+
+/* Lines whose text the pass can touch: not code, diagrams, images, rules. */
+static int obs_text_line(LineKind k)
+{
+    return k != LINE_CODE && k != LINE_MERMAID && k != LINE_IMAGE &&
+           k != LINE_BLANK && k != LINE_HR;
+}
+
+static int obs_raw(unsigned char st) { return (st & (STYLE_CODE | STYLE_MATH)) != 0; }
+
+/* ---- callouts ---- */
+
+static const struct { const char* name; unsigned char kind; } CALLOUT_NAMES[] = {
+    { "note", CALLOUT_NOTE },
+    { "abstract", CALLOUT_ABSTRACT }, { "summary", CALLOUT_ABSTRACT },
+    { "tldr", CALLOUT_ABSTRACT },
+    { "info", CALLOUT_INFO },
+    { "todo", CALLOUT_TODO },
+    { "tip", CALLOUT_TIP }, { "hint", CALLOUT_TIP }, { "important", CALLOUT_TIP },
+    { "success", CALLOUT_SUCCESS }, { "check", CALLOUT_SUCCESS },
+    { "done", CALLOUT_SUCCESS },
+    { "question", CALLOUT_QUESTION }, { "help", CALLOUT_QUESTION },
+    { "faq", CALLOUT_QUESTION },
+    { "warning", CALLOUT_WARNING }, { "caution", CALLOUT_WARNING },
+    { "attention", CALLOUT_WARNING },
+    { "failure", CALLOUT_FAILURE }, { "fail", CALLOUT_FAILURE },
+    { "missing", CALLOUT_FAILURE },
+    { "danger", CALLOUT_DANGER }, { "error", CALLOUT_DANGER },
+    { "bug", CALLOUT_BUG },
+    { "example", CALLOUT_EXAMPLE },
+    { "quote", CALLOUT_QUOTE }, { "cite", CALLOUT_QUOTE },
+};
+
+static unsigned char callout_kind_of(const char* s, size_t n)
+{
+    for (size_t i = 0; i < sizeof CALLOUT_NAMES / sizeof CALLOUT_NAMES[0]; ++i) {
+        const char* nm = CALLOUT_NAMES[i].name;
+        if (strlen(nm) != n) continue;
+        size_t k = 0;
+        while (k < n && (s[k] | 0x20) == nm[k]) k++;
+        if (k == n) return CALLOUT_NAMES[i].kind;
+    }
+    return CALLOUT_NOTE;
+}
+
+/* Parse a `[!kind]±` marker at data[s..e). On success fills the kind word's
+ * range, the fold char and where the title starts. */
+static int callout_marker(const MdDoc* d, size_t s, size_t e,
+                          size_t* ks, size_t* ke, char* fold, size_t* ts)
+{
+    while (s < e && d->data[s] == ' ') s++;
+    if (s + 3 >= e || d->data[s] != '[' || d->data[s + 1] != '!') return 0;
+    if (obs_raw(d->style[s])) return 0;
+    size_t k = s + 2;
+    while (k < e && (((d->data[k] | 0x20) >= 'a' && (d->data[k] | 0x20) <= 'z') ||
+                     (d->data[k] >= '0' && d->data[k] <= '9') ||
+                     d->data[k] == '-' || d->data[k] == '_')) k++;
+    if (k == s + 2 || k >= e || d->data[k] != ']') return 0;
+    *ks = s + 2; *ke = k;
+    k++;
+    *fold = 0;
+    if (k < e && (d->data[k] == '+' || d->data[k] == '-')) *fold = d->data[k++];
+    while (k < e && d->data[k] == ' ') k++;
+    *ts = k;
+    return 1;
+}
+
+/* The soft-break space md4c turned a quote's line end into. md4c hands a
+ * soft break over from a static buffer (no source offset), so it is found
+ * as a ' ' whose neighbours' source bytes straddle a newline. */
+static size_t soft_break_in(const MdDoc* d, const char* src, size_t src_len,
+                            size_t s, size_t e)
+{
+    for (size_t j = s; j < e; ++j) {
+        if (d->data[j] != ' ') continue;
+        size_t so = d->src_map[j];
+        if (so != MD_SRC_NONE && so < src_len &&
+            (src[so] == '\n' || src[so] == '\r')) return j;
+        if (so != MD_SRC_NONE || j == 0 || j + 1 >= d->len) continue;
+        size_t pv = d->src_map[j - 1], nx = d->src_map[j + 1];
+        if (pv == MD_SRC_NONE || nx == MD_SRC_NONE || nx <= pv + 1 ||
+            nx > src_len) continue;
+        if (memchr(src + pv + 1, '\n', nx - pv - 1)) return j;
+    }
+    return (size_t)-1;
+}
+
+static void callouts_pass(MdDoc* d, const char* src, size_t src_len, Cuts* cuts)
+{
+    /* Count heads first: each may split its line in two (title / body). */
+    size_t heads = 0;
+    for (size_t i = 0; i < d->line_count; ++i) {
+        const MdLine* l = &d->lines[i];
+        size_t ks, ke, ts; char fold;
+        if (l->kind == LINE_QUOTE &&
+            callout_marker(d, l->start, l->start + l->len, &ks, &ke, &fold, &ts))
+            heads++;
+    }
+    if (heads == 0) return;
+
+    MdLine* out = malloc((d->line_count + heads) * sizeof *out);
+    if (!out) return;
+    size_t o = 0;
+    unsigned char cur = 0;          /* kind of the callout being continued */
+    for (size_t i = 0; i < d->line_count; ++i) {
+        MdLine l = d->lines[i];
+        size_t ks, ke, ts; char fold;
+        if (l.kind == LINE_QUOTE &&
+            callout_marker(d, l.start, l.start + l.len, &ks, &ke, &fold, &ts))
+        {
+            size_t e  = l.start + l.len;
+            size_t sb = soft_break_in(d, src, src_len, ke + 1, e);
+            size_t te = (sb == (size_t)-1) ? e : sb;
+            if (ts > te) ts = te;      /* no title: don't run into the body */
+            cur = callout_kind_of(d->data + ks, ke - ks);
+
+            MdLine head = l;
+            head.callout      = cur;
+            head.callout_head = 1;
+            head.callout_fold = fold;
+            if (te > ts) {
+                cuts_add(cuts, l.start, ts - l.start);   /* `[!kind]± ` */
+            } else {
+                /* No title: the kind's own name is the title. */
+                cuts_add(cuts, l.start, ks - l.start);
+                cuts_add(cuts, ke, ts - ke);
+                if (d->data[ks] >= 'a' && d->data[ks] <= 'z') d->data[ks] -= 32;
+            }
+            head.len = te - l.start;
+            out[o++] = head;
+            if (sb != (size_t)-1) {
+                cuts_add(cuts, sb, 1);
+                MdLine body = l;
+                body.kind     = LINE_NORMAL;
+                body.start    = sb + 1;
+                body.len      = e - (sb + 1);
+                body.callout  = cur;
+                body.cached_h = -1;
+                out[o++] = body;
+            }
+            continue;
+        }
+        if (l.kind == LINE_BLANK) cur = 0;
+        if (cur) {
+            l.callout = cur;
+            if (l.kind == LINE_QUOTE) l.kind = LINE_NORMAL;
+        }
+        out[o++] = l;
+    }
+    free(d->lines);
+    d->lines      = out;
+    d->line_count = o;
+    d->line_cap   = d->line_count + heads;
+}
+
+/* ---- %%comments%% ---- */
+
+static void comments_pass(MdDoc* d, Cuts* cuts)
+{
+    int    open = 0;
+    size_t from = 0;
+    for (size_t li = 0; li < d->line_count; ++li) {
+        const MdLine* l = &d->lines[li];
+        if (!obs_text_line(l->kind)) continue;
+        size_t e = l->start + l->len;
+        for (size_t i = l->start; i + 1 < e; ++i) {
+            if (d->data[i] != '%' || d->data[i + 1] != '%' ||
+                obs_raw(d->style[i])) continue;
+            if (!open) { open = 1; from = i; }
+            else       { open = 0; cuts_add(cuts, from, i + 2 - from); }
+            i++;
+        }
+    }
+    /* An unclosed `%%` hides nothing (it is probably literal). */
+}
+
+/* ---- ==highlights== ---- */
+
+static void highlights_pass(MdDoc* d, Cuts* cuts)
+{
+    for (size_t li = 0; li < d->line_count; ++li) {
+        const MdLine* l = &d->lines[li];
+        if (!obs_text_line(l->kind)) continue;
+        size_t e = l->start + l->len;
+        for (size_t i = l->start; i + 2 < e; ++i) {
+            if (d->data[i] != '=' || d->data[i + 1] != '=' ||
+                obs_raw(d->style[i])) continue;
+            char after = d->data[i + 2];
+            if (after == ' ' || after == '=') { i++; continue; }
+            if (i > l->start && d->data[i - 1] == '=') continue;
+            size_t j = i + 2;
+            while (j + 1 < e &&
+                   !(d->data[j] == '=' && d->data[j + 1] == '=' &&
+                     d->data[j - 1] != ' ' && !obs_raw(d->style[j])))
+                j++;
+            if (j + 1 >= e) break;
+            for (size_t k = i + 2; k < j; ++k) d->style[k] |= STYLE_HIGHLIGHT;
+            cuts_add(cuts, i, 2);
+            cuts_add(cuts, j, 2);
+            i = j + 1;
+        }
+    }
+}
+
+/* ---- [[wiki links]] ---- */
+
+static char* dup_trim(const char* s, size_t n)
+{
+    while (n && (*s == ' ' || *s == '\t')) { s++; n--; }
+    while (n && (s[n - 1] == ' ' || s[n - 1] == '\t')) n--;
+    char* r = malloc(n + 1);
+    if (!r) return NULL;
+    memcpy(r, s, n);
+    r[n] = 0;
+    return r;
+}
+
+static void wikis_post(MdDoc* d, Cuts* cuts)
+{
+    if (!d->data) return;
+    for (size_t li = 0; li < d->line_count; ++li) {
+        const MdLine* l = &d->lines[li];
+        if (!obs_text_line(l->kind)) continue;
+        size_t le = l->start + l->len;
+        for (size_t i = l->start; i + 1 < le; ++i) {
+            if (d->data[i] != '[' || d->data[i + 1] != '[' ||
+                obs_raw(d->style[i])) continue;
+            size_t end = i + 2;
+            while (end + 1 < le &&
+                   !(d->data[end] == ']' && d->data[end + 1] == ']')) end++;
+            if (end + 1 >= le) continue;
+
+            size_t is = i + 2;
+            const char* bar = memchr(d->data + is, '|', end - is);
+            size_t te = bar ? (size_t)(bar - d->data) : end;
+
+            for (size_t k = i; k < end + 2; ++k) d->style[k] |= STYLE_LINK;
+
+            if (d->wiki_count >= d->wiki_cap) {
+                size_t nc = d->wiki_cap ? d->wiki_cap * 2 : 8;
+                MdWiki* nw = realloc(d->wikis, nc * sizeof(MdWiki));
+                if (!nw) return;
+                d->wikis = nw; d->wiki_cap = nc;
+            }
+            /* What stays on screen: the alias, else the target (a bare
+             * `#Heading` shows as the heading). */
+            size_t ds = bar ? te + 1 : is;
+            if (!bar && ds < end && d->data[ds] == '#') ds++;
+            cuts_add(cuts, i, ds - i);
+            cuts_add(cuts, end, 2);
+            /* `![[note]]` that isn't an image (those became LINE_IMAGE):
+             * no transclusion here, so it reads as a plain link. */
+            if (i > l->start && d->data[i - 1] == '!') cuts_add(cuts, i - 1, 1);
+
+            d->wikis[d->wiki_count++] = (MdWiki){
+                .start      = ds,
+                .end        = end,
+                .name_start = ds,
+                .name_len   = end - ds,
+                .target     = dup_trim(d->data + is, te - is),
+            };
+            i = end + 1;
+        }
+    }
+}
+
+/* Lines a cut emptied (a comment-only paragraph) are dropped, and the
+ * blank rows around them folded into one. */
+static void drop_emptied_lines(MdDoc* d, const size_t* old_len)
+{
+    size_t o = 0;
+    for (size_t i = 0; i < d->line_count; ++i) {
+        MdLine* l = &d->lines[i];
+        int emptied = old_len[i] > 0 && l->len == 0 && !l->callout_head &&
+                      (l->kind == LINE_NORMAL || l->kind == LINE_QUOTE);
+        if (emptied) continue;
+        if (l->kind == LINE_BLANK && o > 0 && d->lines[o - 1].kind == LINE_BLANK)
+            continue;
+        d->lines[o++] = *l;
+    }
+    while (o > 0 && d->lines[o - 1].kind == LINE_BLANK) o--;
+    d->line_count = o;
+}
+
+static void obsidian_post(MdDoc* d, const char* src, size_t src_len)
+{
+    if (!d->data || d->len == 0) return;
+    Cuts cuts = { 0 };
+    callouts_pass(d, src, src_len, &cuts);
+    comments_pass(d, &cuts);
+    highlights_pass(d, &cuts);
+    wikis_post(d, &cuts);
+    if (cuts.n > 0 && cuts_finish(&cuts)) {
+        size_t* old_len = malloc((d->line_count + 1) * sizeof *old_len);
+        if (old_len) {
+            for (size_t i = 0; i < d->line_count; ++i) old_len[i] = d->lines[i].len;
+            cuts_apply(d, &cuts);
+            drop_emptied_lines(d, old_len);
+            free(old_len);
+        }
+    }
+    free(cuts.v);
+    free(cuts.cum);
+}
+
 
 /* A byte that may appear inside a tag name: word chars plus `-` and `/`,
  * with every non-ASCII byte treated as a word byte so UTF-8 names survive.
@@ -861,6 +1243,7 @@ int md_doc_parse(const char* src, size_t src_len, MdDoc* out)
     memset(out, 0, sizeof *out);
     ParseCtx ctx = { .doc = out };
     const char* md_orig = src;     /* before BOM strip; src_map offsets vs this */
+    size_t      md_orig_len = src_len;
 
     /* Strip UTF-8 BOM (EF BB BF) — md4c counts those bytes as line content
      * so e.g. "\xef\xbb\xbf# Heading" never matches the H1 production
@@ -892,7 +1275,7 @@ int md_doc_parse(const char* src, size_t src_len, MdDoc* out)
            out->lines[out->line_count - 1].kind == LINE_BLANK) {
         out->line_count--;
     }
-    wikis_post(out);
+    obsidian_post(out, md_orig, md_orig_len);
     tags_post(out);
     /* If parsing bailed mid-link the orphaned href would leak. */
     free(ctx.link_href);
@@ -906,6 +1289,7 @@ void md_doc_free(MdDoc* d)
     free(d->style);
     free(d->src_map);
     free(d->lines);
+    for (size_t i = 0; i < d->wiki_count; ++i) free(d->wikis[i].target);
     free(d->wikis);
     free(d->tags);
     for (size_t i = 0; i < d->link_count; ++i) free(d->links[i].href);

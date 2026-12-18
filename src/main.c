@@ -154,7 +154,7 @@ static void resolve_data_paths(void)
 
 /* Click hit kinds. The `kind` field on struct ClickHit (defined in app.h)
  * is one of these. */
-enum ClickHitKind { HIT_WIKI, HIT_TASK };
+enum ClickHitKind { HIT_WIKI, HIT_TASK, HIT_CALLOUT };  /* CALLOUT: byte_start = line index */
 
 /* The accelerator modifier: Cmd on macOS, Ctrl everywhere else.
  *
@@ -2151,8 +2151,13 @@ static int fm_get_string(const char* fm, size_t fm_len, const char* key,
  * called once per tag with a non-NUL-terminated slice + length. */
 typedef void (*FmTagCb)(const char* tag, size_t tlen, void* ud);
 
-static void fm_each_tag(const char* fm, size_t fm_len, FmTagCb cb, void* ud)
+/* Every item of the list-valued frontmatter key `key` (flow `[a, b]` or
+ * block `- a` form). With `scalar_ok`, a plain `key: value` counts as a
+ * one-item list (aliases); tags keep their old reading of a scalar. */
+static void fm_each_list(const char* fm, size_t fm_len, const char* key,
+                         bool scalar_ok, FmTagCb cb, void* ud)
 {
+    size_t kl = strlen(key);
     size_t i = 0;
     while (i < fm_len) {
         size_t ls = i;
@@ -2160,10 +2165,18 @@ static void fm_each_tag(const char* fm, size_t fm_len, FmTagCb cb, void* ud)
         size_t le = i;
         if (i < fm_len) i++;
         if (le > ls && fm[le - 1] == '\r') le--;
-        if (le < ls + 5) continue;
-        if (memcmp(fm + ls, "tags:", 5) != 0) continue;
-        size_t vs = ls + 5;
+        if (le < ls + kl + 1) continue;
+        if (memcmp(fm + ls, key, kl) != 0 || fm[ls + kl] != ':') continue;
+        size_t vs = ls + kl + 1;
         while (vs < le && (fm[vs] == ' ' || fm[vs] == '\t')) vs++;
+        if (scalar_ok && vs < le && fm[vs] != '[') {
+            size_t ve = le;
+            while (ve > vs && (fm[ve - 1] == ' ' || fm[ve - 1] == '\t')) ve--;
+            if (ve - vs >= 2 && (fm[vs] == '"' || fm[vs] == '\'') &&
+                fm[ve - 1] == fm[vs]) { vs++; ve--; }
+            if (ve > vs && cb) cb(fm + vs, ve - vs, ud);
+            return;
+        }
         if (vs < le && fm[vs] == '[') {
             vs++;
             while (vs < le && fm[vs] != ']') {
@@ -2210,6 +2223,11 @@ static void fm_each_tag(const char* fm, size_t fm_len, FmTagCb cb, void* ud)
     }
 }
 
+static void fm_each_tag(const char* fm, size_t fm_len, FmTagCb cb, void* ud)
+{
+    fm_each_list(fm, fm_len, "tags", false, cb, ud);
+}
+
 /* Append a tag to App.fm_tags_csv as a space-separated list. Truncates
  * silently if the buffer is full so we never overflow. */
 static void fm_tag_to_csv_cb(const char* t, size_t n, void* ud)
@@ -2224,6 +2242,107 @@ static void fm_tag_to_csv_cb(const char* t, size_t n, void* ud)
     a->fm_tags_csv[cur + n] = 0;
 }
 
+/* Append `n` bytes to a property value, stripping one pair of matched
+ * quotes; items of a list are joined with '\x1f'. Truncates silently. */
+static void fm_prop_append(struct FmProp* p, const char* s, size_t n, bool item)
+{
+    while (n > 0 && (*s == ' ' || *s == '\t')) { s++; n--; }
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r')) n--;
+    if (n >= 2 && ((s[0] == '"' && s[n - 1] == '"') ||
+                   (s[0] == '\'' && s[n - 1] == '\'')))
+    { s++; n -= 2; }
+    if (n == 0) return;
+    size_t cur = strlen(p->val);
+    size_t sep = cur ? 1 : 0;
+    if (cur + sep + n + 1 > sizeof p->val) {
+        if (cur + sep + 1 >= sizeof p->val) return;
+        n = sizeof p->val - cur - sep - 1;
+    }
+    if (sep) p->val[cur++] = item ? '\x1f' : ' ';
+    memcpy(p->val + cur, s, n);
+    p->val[cur + n] = 0;
+}
+
+/* Collect every top-level property of the frontmatter into a->fm_props.
+ * Scalars, flow lists `[a, b]`, block lists `- a`, and folded / literal
+ * block scalars (`>` / `|`, joined into one line) are understood. */
+static void fm_collect_props(App* a, const char* fm, size_t fm_len)
+{
+    a->fm_prop_count = 0;
+    int cap = (int)(sizeof a->fm_props / sizeof a->fm_props[0]);
+    struct FmProp* cur = NULL;
+    int block = 0;   /* 1 = collecting `- item` lines, 2 = block scalar */
+    size_t i = 0;
+    while (i < fm_len) {
+        size_t ls = i;
+        while (i < fm_len && fm[i] != '\n') i++;
+        size_t le = i;
+        if (i < fm_len) i++;
+        if (le > ls && fm[le - 1] == '\r') le--;
+        if (le == ls) continue;
+        bool indented = fm[ls] == ' ' || fm[ls] == '\t';
+        size_t p = ls;
+        while (p < le && (fm[p] == ' ' || fm[p] == '\t')) p++;
+        if (p == le || fm[p] == '#') continue;
+
+        if (cur && (indented || fm[p] == '-')) {
+            if (fm[p] == '-' && block != 2 &&
+                (p + 1 == le || fm[p + 1] == ' ' || fm[p + 1] == '\t'))
+            {
+                cur->list = true;
+                fm_prop_append(cur, fm + p + 1, le - p - 1, true);
+            } else if (indented && block == 2) {
+                fm_prop_append(cur, fm + p, le - p, false);
+            }
+            continue;
+        }
+        if (indented) continue;
+
+        /* `key: value` at column 0. */
+        size_t k = ls;
+        while (k < le && fm[k] != ':') k++;
+        if (k == le || k == ls) { cur = NULL; continue; }
+        if (k + 1 < le && fm[k + 1] != ' ' && fm[k + 1] != '\t') {
+            cur = NULL; continue;   /* `http://...` style line, not a key */
+        }
+        if (a->fm_prop_count >= cap) break;
+        cur = &a->fm_props[a->fm_prop_count++];
+        memset(cur, 0, sizeof *cur);
+        size_t kn = k - ls;
+        while (kn > 0 && (fm[ls + kn - 1] == ' ' || fm[ls + kn - 1] == '\t')) kn--;
+        if (kn >= sizeof cur->key) kn = sizeof cur->key - 1;
+        memcpy(cur->key, fm + ls, kn);
+        cur->key[kn] = 0;
+
+        size_t vs = k + 1;
+        while (vs < le && (fm[vs] == ' ' || fm[vs] == '\t')) vs++;
+        block = 0;
+        if (vs == le) {
+            block = 1;
+        } else if (fm[vs] == '|' || fm[vs] == '>') {
+            block = 2;
+        } else if (fm[vs] == '[') {
+            cur->list = true;
+            size_t q = vs + 1, end = le;
+            while (end > q && fm[end - 1] != ']') end--;
+            if (end > q) end--; else end = le;
+            while (q < end) {
+                size_t s = q;
+                char quote = 0;
+                while (q < end && (quote || fm[q] != ',')) {
+                    if (!quote && (fm[q] == '"' || fm[q] == '\'')) quote = fm[q];
+                    else if (quote && fm[q] == quote) quote = 0;
+                    q++;
+                }
+                fm_prop_append(cur, fm + s, q - s, true);
+                if (q < end) q++;
+            }
+        } else {
+            fm_prop_append(cur, fm + vs, le - vs, false);
+        }
+    }
+}
+
 static void reparse_preview(App* a)
 {
     md_doc_free(&a->doc);
@@ -2236,6 +2355,7 @@ static void reparse_preview(App* a)
     a->fm_body_start  = 0;
     a->fm_title[0]    = 0;
     a->fm_tags_csv[0] = 0;
+    a->fm_prop_count  = 0;
 
     size_t fm_start = 0, fm_end = 0, body_start = 0;
     if (frontmatter_scan(a->buf.data, a->buf.len,
@@ -2252,6 +2372,7 @@ static void reparse_preview(App* a)
         /* Build a space-separated csv of tag names so the render code can
          * walk it without re-parsing each frame. */
         fm_each_tag(fm, fm_len, fm_tag_to_csv_cb, a);
+        fm_collect_props(a, fm, fm_len);
     }
 
     md_doc_parse(a->buf.data + body_start,
@@ -7396,6 +7517,54 @@ static void app_shutdown(App* a)
 
 /* ----------------------------- preview render --------------------------- */
 
+static void fm_clip_push(App* a, SDL_Rect r, SDL_Rect* saved, SDL_bool* had);
+static void fm_clip_pop(App* a, const SDL_Rect* saved, SDL_bool had);
+
+/* Obsidian's callout palette, one accent per CalloutKind. */
+static SDL_Color callout_color(unsigned char kind)
+{
+    static const SDL_Color C[CALLOUT_KIND_COUNT] = {
+        [CALLOUT_NONE]     = { 158, 158, 158, 255 },
+        [CALLOUT_NOTE]     = {   8, 109, 221, 255 },
+        [CALLOUT_ABSTRACT] = {   0, 191, 188, 255 },
+        [CALLOUT_INFO]     = {   8, 109, 221, 255 },
+        [CALLOUT_TODO]     = {   8, 109, 221, 255 },
+        [CALLOUT_TIP]      = {   0, 191, 188, 255 },
+        [CALLOUT_SUCCESS]  = {   8, 185,  78, 255 },
+        [CALLOUT_QUESTION] = { 236, 117,   0, 255 },
+        [CALLOUT_WARNING]  = { 236, 117,   0, 255 },
+        [CALLOUT_FAILURE]  = { 233,  49,  71, 255 },
+        [CALLOUT_DANGER]   = { 233,  49,  71, 255 },
+        [CALLOUT_BUG]      = { 233,  49,  71, 255 },
+        [CALLOUT_EXAMPLE]  = { 120,  82, 238, 255 },
+        [CALLOUT_QUOTE]    = { 158, 158, 158, 255 },
+    };
+    return C[kind < CALLOUT_KIND_COUNT ? kind : 0];
+}
+
+/* The `==highlight==` marker pen: a translucent amber that reads on light
+ * and dark themes alike. */
+static void set_highlight_pen(App* a)
+{
+    SDL_SetRenderDrawBlendMode(a->renderer, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(a->renderer, 255, 200, 0, 90);
+}
+
+/* Callout chrome for one row: a tinted box with the kind's accent bar. */
+static void callout_row_chrome(App* a, unsigned char kind, int y, int h)
+{
+    SDL_Color cc = callout_color(kind);
+    int bx = doc_x_left(a) + MARGIN_X - 12;
+    int br = doc_x_right(a) - MARGIN_X + 12;
+    SDL_SetRenderDrawBlendMode(a->renderer, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(a->renderer, cc.r, cc.g, cc.b, 28);
+    SDL_Rect bg = { bx, y, br - bx, h };
+    SDL_RenderFillRect(a->renderer, &bg);
+    SDL_SetRenderDrawColor(a->renderer, cc.r, cc.g, cc.b, 230);
+    SDL_Rect bar = { bx, y, 3, h };
+    SDL_RenderFillRect(a->renderer, &bar);
+}
+
 static Font* pick_font(const App* a, LineKind kind, unsigned char style)
 {
     switch (kind) {
@@ -7490,6 +7659,12 @@ static int styled_run(App* a, LineKind kind,
                 SDL_SetRenderDrawColor(a->renderer,
                     dec->bg.r, dec->bg.g, dec->bg.b, 255);
                 SDL_RenderFillRect(a->renderer, &bg);
+            }
+            if (s & STYLE_HIGHLIGHT) {
+                SDL_Rect hl = { x, y_baseline - font_ascent(f),
+                                run_w, font_line_height(f) };
+                set_highlight_pen(a);
+                SDL_RenderFillRect(a->renderer, &hl);
             }
             font_draw_line(f, p + i, j - i, x, y_baseline, c);
             if (dec && dec->has_ul) {
@@ -7606,7 +7781,9 @@ static void render_line(App* a, const MdLine* line, int* y_inout, bool draw)
                     a->bg_code.r, a->bg_code.g, a->bg_code.b, a->bg_code.a);   \
                 SDL_RenderFillRect(a->renderer, &bg);                          \
             }                                                                  \
-            if (draw && line->kind == LINE_QUOTE) {                            \
+            if (draw && line->callout)                                         \
+                callout_row_chrome(a, line->callout, (y_row), lh);             \
+            if (draw && line->kind == LINE_QUOTE && !line->callout) {          \
                 SDL_Rect bar = { xL + MARGIN_X - 8, (y_row), 3, lh };          \
                 SDL_Color qb = (a->theme_flags & THEME_QUOTE_BAR)              \
                                ? a->fg_link : a->fg_quote;                     \
@@ -7614,6 +7791,52 @@ static void render_line(App* a, const MdLine* line, int* y_inout, bool draw)
                 SDL_RenderFillRect(a->renderer, &bar);                         \
             }                                                                  \
         } while (0)
+
+    /* Callout title row: the kind's accent, bold, on the tinted box. */
+    if (line->callout_head) {
+        int pad = lh / 3;
+        Font* tf = a->font_body_bold;
+        SDL_Color cc = callout_color(line->callout);
+        if (draw) {
+            callout_row_chrome(a, line->callout, y, lh + pad);
+            int tx = x_start;
+            /* Fold marker for `[!kind]-` / `[!kind]+`. */
+            if (line->callout_fold) {
+                int cx = tx, cy = y + pad / 2 + lh / 2, r = lh / 5;
+                SDL_SetRenderDrawColor(a->renderer, cc.r, cc.g, cc.b, 255);
+                for (int k = 0; k <= r; ++k) {
+                    if (line->callout_fold == '-')       /* ▸ collapsed */
+                        SDL_RenderDrawLine(a->renderer, cx + k, cy - (r - k),
+                                           cx + k, cy + (r - k));
+                    else                                 /* ▾ open */
+                        SDL_RenderDrawLine(a->renderer, cx - r + k, cy - r / 2 + k,
+                                           cx + r - k, cy - r / 2 + k);
+                }
+                tx += lh / 2 + 4;
+            }
+            SDL_Rect clip = { tx, y, wrap_r - tx, lh + pad };
+            SDL_Rect sv; SDL_bool hd;
+            fm_clip_push(a, clip, &sv, &hd);
+            font_draw_line(tf, a->doc.data + line->start, line->len,
+                           tx, y + pad / 2 + font_ascent(tf), cc);
+            fm_clip_pop(a, &sv, hd);
+            if (line->callout_fold && !a->edit_mode) {
+                if (a->hit_count >= a->hit_cap) {
+                    a->hit_cap = a->hit_cap ? a->hit_cap * 2 : 16;
+                    a->hits = realloc(a->hits, a->hit_cap * sizeof(*a->hits));
+                }
+                a->hits[a->hit_count++] = (struct ClickHit){
+                    .rect = { doc_x_left(a) + MARGIN_X - 12, y,
+                              wrap_r - (doc_x_left(a) + MARGIN_X - 12) + 12,
+                              lh + pad },
+                    .byte_start = (size_t)(line - a->doc.lines),
+                    .kind = HIT_CALLOUT,
+                };
+            }
+        }
+        *y_inout = y + lh + pad;
+        return;
+    }
 
     ROW_CHROME(y);
 
@@ -7781,6 +8004,13 @@ static void render_line(App* a, const MdLine* line, int* y_inout, bool draw)
         while (i < len && data[i] == ' ') {
             int sp = font_measure(base, " ", 1);
             if (x + sp > wrap_r) { i++; continue; }
+            /* A highlight runs on through the spaces between its words. */
+            if (draw && (style[i] & STYLE_HIGHLIGHT) && i + 1 < len &&
+                (style[i + 1] & STYLE_HIGHLIGHT)) {
+                SDL_Rect hl = { x, y, sp, font_line_height(base) };
+                set_highlight_pen(a);
+                SDL_RenderFillRect(a->renderer, &hl);
+            }
             x += sp;
             i++;
         }
@@ -7918,18 +8148,85 @@ static void render_preview_selection(App* a)
     }
 }
 
-/* Draw the frontmatter properties pill at the top of preview. Returns the
- * total y-advance (0 if no pill was drawn). When `draw` is false, only the
- * height is computed — used by the scroll math. */
+/* Lay out `s` word-wrapped into width `w` starting at (x, y), drawing it when
+ * `draw` is set. A word wider than the column is broken between characters.
+ * Returns the height used (at least one line). */
+static int fm_draw_wrapped(App* a, Font* f, const char* s, size_t n,
+                           int x, int w, int y, SDL_Color col, bool draw)
+{
+    int lh = font_line_height(f);
+    int asc = font_ascent(f);
+    int lines = 0;
+    size_t i = 0;
+    while (i < n || lines == 0) {
+        while (i < n && s[i] == ' ') i++;
+        size_t ls = i, fit = i;
+        size_t last_space = (size_t)-1;
+        while (fit < n) {
+            size_t nx = fit + 1;
+            while (nx < n && ((unsigned char)s[nx] & 0xC0) == 0x80) nx++;
+            if (font_measure(f, s + ls, nx - ls) > w && fit > ls) break;
+            if (s[fit] == ' ') last_space = fit;
+            fit = nx;
+        }
+        size_t le = fit;
+        if (fit < n && last_space != (size_t)-1 && last_space > ls)
+            le = last_space;
+        if (draw && le > ls)
+            font_draw_line(f, s + ls, le - ls, x, y + lines * lh + asc, col);
+        lines++;
+        i = le;
+        if (i >= n) break;
+    }
+    return lines * lh;
+}
+
+/* Narrow the renderer's clip to `r` (intersected with any clip already
+ * set); fm_clip_pop restores the previous one. */
+static void fm_clip_push(App* a, SDL_Rect r, SDL_Rect* saved, SDL_bool* had)
+{
+    *had = SDL_RenderIsClipEnabled(a->renderer);
+    if (*had) {
+        SDL_RenderGetClipRect(a->renderer, saved);
+        SDL_Rect o;
+        if (!SDL_IntersectRect(&r, saved, &o)) o = (SDL_Rect){ r.x, r.y, 0, 0 };
+        r = o;
+    }
+    SDL_RenderSetClipRect(a->renderer, &r);
+}
+
+static void fm_clip_pop(App* a, const SDL_Rect* saved, SDL_bool had)
+{
+    SDL_RenderSetClipRect(a->renderer, had ? saved : NULL);
+}
+
+static bool fm_key_is(const char* k, const char* want)
+{
+    return SDL_strcasecmp(k, want) == 0;
+}
+
+/* Draw the frontmatter properties block at the top of preview: the note's
+ * title as a heading, then a two-column table of every other property, the
+ * key muted on the left and the value wrapped on the right. List values are
+ * chips; `tags` chips are clickable (vault search). Returns the total
+ * y-advance (0 if nothing was drawn). When `draw` is false, only the height
+ * is computed — used by the scroll math. */
 static int render_frontmatter_pill(App* a, int x_left, int y_top, bool draw)
 {
     if (!a->fm_present) return 0;
-    if (!a->fm_title[0] && !a->fm_tags_csv[0]) return 0;
+    if (!a->fm_title[0] && a->fm_prop_count == 0) return 0;
 
     int xL = x_left + MARGIN_X;
     int xR = doc_x_right(a) - MARGIN_X;
     int y  = y_top;
     int rh = font_line_height(a->font_body);
+    int pad = rh / 2;
+
+    /* The property shown as the heading isn't repeated in the table. */
+    bool has_title_key = false;
+    for (int i = 0; i < a->fm_prop_count; ++i)
+        if (fm_key_is(a->fm_props[i].key, "title")) has_title_key = true;
+    const char* title_key = has_title_key ? "title" : "name";
 
     /* Top divider. */
     if (draw) {
@@ -7942,61 +8239,117 @@ static int render_frontmatter_pill(App* a, int x_left, int y_top, bool draw)
 
     /* Title (h2 size). */
     if (a->fm_title[0]) {
-        if (draw) {
-            font_draw_line(a->font_h2, a->fm_title, strlen(a->fm_title),
-                           xL, y + font_ascent(a->font_h2),
-                           a->fg_heading);
-        }
-        y += font_line_height(a->font_h2) + 4;
+        int hw = font_line_height(a->font_h2);
+        y += fm_draw_wrapped(a, a->font_h2, a->fm_title, strlen(a->fm_title),
+                             xL, xR - xL, y, a->fg_heading, draw);
+        y += hw / 4;
     }
 
-    /* Tags as colored pills. Records rects on the App during the draw pass
-     * so the click handler can pivot a chip click to vault search. */
+    /* Key column: as wide as the widest key, capped at a third. */
+    int keyw = 0;
+    for (int i = 0; i < a->fm_prop_count; ++i) {
+        const struct FmProp* p = &a->fm_props[i];
+        if (a->fm_title[0] && fm_key_is(p->key, title_key)) continue;
+        int kw = font_measure(a->font_body, p->key, strlen(p->key));
+        if (kw > keyw) keyw = kw;
+    }
+    keyw += rh * 2;
+    if (keyw > (xR - xL) / 3) keyw = (xR - xL) / 3;
+    int xV = xL + keyw;
+    int vw = xR - xV;
+    if (vw < rh * 4) vw = rh * 4;
+
     if (draw) a->fm_chip_count = 0;
-    if (a->fm_tags_csv[0]) {
-        int cx = xL;
-        const char* p = a->fm_tags_csv;
-        while (*p) {
-            const char* s = p;
-            while (*p && *p != ' ') p++;
-            size_t n = (size_t)(p - s);
-            char chip[80];
-            int chiplen = snprintf(chip, sizeof chip, "#%.*s", (int)n, s);
-            int cw = font_measure(a->font_body, chip, chiplen);
-            int chip_w = cw + 12;
-            int chip_h = rh + 2;
-            if (cx + chip_w > xR) {
-                cx = xL;
-                y += chip_h + 4;
-            }
-            if (draw) {
-                SDL_Rect r = { cx, y, chip_w, chip_h };
-                SDL_SetRenderDrawColor(a->renderer,
-                    a->bg_sidebar_active.r, a->bg_sidebar_active.g,
-                    a->bg_sidebar_active.b, 200);
-                SDL_RenderFillRect(a->renderer, &r);
-                font_draw_line(a->font_body, chip, chiplen,
-                               cx + 6,
-                               y + font_ascent(a->font_body),
-                               tag_color(a));
-                if (a->fm_chip_count <
-                    (int)(sizeof a->fm_chip_hits / sizeof a->fm_chip_hits[0]))
-                {
-                    struct FmChip* h = &a->fm_chip_hits[a->fm_chip_count++];
-                    h->rect = r;
-                    size_t tn = n;
-                    if (tn >= sizeof h->tag) tn = sizeof h->tag - 1;
-                    memcpy(h->tag, s, tn);
-                    h->tag[tn] = 0;
+    SDL_Color fg_key = a->fg_muted;
+    int chip_h = rh + 2;
+    for (int i = 0; i < a->fm_prop_count; ++i) {
+        const struct FmProp* p = &a->fm_props[i];
+        if (a->fm_title[0] && fm_key_is(p->key, title_key)) continue;
+        bool is_tags = fm_key_is(p->key, "tags") || fm_key_is(p->key, "tag");
+        int row_top = y;
+        int vh;
+
+        if (p->list || is_tags) {
+            /* Chips, wrapping onto further rows. Scalar `tags: a b` splits on
+             * spaces like Obsidian does. */
+            int cx = xV;
+            int cy = y;
+            const char* s = p->val;
+            char sep = p->list ? '\x1f' : ' ';
+            bool any = false;
+            while (*s) {
+                const char* e = s;
+                while (*e && *e != sep) e++;
+                size_t n = (size_t)(e - s);
+                if (n > 0) {
+                    char chip[160];
+                    int cl = snprintf(chip, sizeof chip, "%s%.*s",
+                                      is_tags && s[0] != '#' ? "#" : "",
+                                      (int)n, s);
+                    if (cl >= (int)sizeof chip) cl = (int)sizeof chip - 1;
+                    int cw = font_measure(a->font_body, chip, (size_t)cl) + 12;
+                    if (cw > vw) cw = vw;
+                    if (any && cx + cw > xV + vw) { cx = xV; cy += chip_h + 4; }
+                    if (draw) {
+                        SDL_Rect r = { cx, cy, cw, chip_h };
+                        SDL_SetRenderDrawColor(a->renderer,
+                            a->bg_sidebar_active.r, a->bg_sidebar_active.g,
+                            a->bg_sidebar_active.b, 200);
+                        SDL_RenderFillRect(a->renderer, &r);
+                        SDL_Rect clip = { cx, cy, cw - 6, chip_h };
+                        SDL_Rect sv; SDL_bool hd;
+                        fm_clip_push(a, clip, &sv, &hd);
+                        font_draw_line(a->font_body, chip, (size_t)cl, cx + 6,
+                                       cy + 1 + font_ascent(a->font_body),
+                                       is_tags ? tag_color(a) : a->fg);
+                        fm_clip_pop(a, &sv, hd);
+                        if (is_tags && a->fm_chip_count <
+                            (int)(sizeof a->fm_chip_hits / sizeof a->fm_chip_hits[0]))
+                        {
+                            struct FmChip* h = &a->fm_chip_hits[a->fm_chip_count++];
+                            h->rect = r;
+                            const char* t = s[0] == '#' ? s + 1 : s;
+                            size_t tn = n - (size_t)(t - s);
+                            if (tn >= sizeof h->tag) tn = sizeof h->tag - 1;
+                            memcpy(h->tag, t, tn);
+                            h->tag[tn] = 0;
+                        }
+                    }
+                    cx += cw + 6;
+                    any = true;
                 }
+                s = *e ? e + 1 : e;
             }
-            cx += chip_w + 6;
-            while (*p == ' ') p++;
+            vh = any ? cy + chip_h - y : rh;
+            if (!any && draw)
+                font_draw_line(a->font_body, "-", 1, xV,
+                               y + font_ascent(a->font_body), a->fg_muted);
+        } else if (p->val[0]) {
+            bool url = !strncmp(p->val, "http://", 7) ||
+                       !strncmp(p->val, "https://", 8);
+            vh = fm_draw_wrapped(a, a->font_body, p->val, strlen(p->val),
+                                 xV, vw, y + 1, url ? a->fg_link : a->fg, draw);
+        } else {
+            vh = rh;
+            if (draw)
+                font_draw_line(a->font_body, "-", 1, xV,
+                               y + 1 + font_ascent(a->font_body), a->fg_muted);
         }
-        y += rh + 6;
+
+        /* Key, clipped to its column. */
+        if (draw) {
+            SDL_Rect clip = { xL, row_top, keyw - rh / 2, vh + 2 };
+            SDL_Rect sv; SDL_bool hd;
+            fm_clip_push(a, clip, &sv, &hd);
+            font_draw_line(a->font_body, p->key, strlen(p->key), xL,
+                           row_top + 1 + font_ascent(a->font_body), fg_key);
+            fm_clip_pop(a, &sv, hd);
+        }
+        y = row_top + (vh > chip_h ? vh : chip_h) + pad;
     }
 
     /* Bottom divider. */
+    y += 4;
     if (draw) {
         SDL_SetRenderDrawColor(a->renderer,
             a->fg_muted.r, a->fg_muted.g, a->fg_muted.b, 60);
@@ -9045,9 +9398,13 @@ static int render_preview(App* a, bool draw)
                 cb_i0, cb_i1);                                              \
             cb_open = false;                                                \
         } while (0)
+    bool callout_folded = false;      /* inside a `[!kind]-` body */
     for (size_t i = 0; i < a->doc.line_count; ++i) {
         MdLine* l = &a->doc.lines[i];
         if (cb_open && i >= cb_i1) CODE_BTN_FLUSH();
+        if (l->callout_head) callout_folded = l->callout_fold == '-';
+        else if (!l->callout) callout_folded = false;
+        else if (callout_folded) { l->cached_h = 0; continue; }
         if (l->kind == LINE_MERMAID) {
             size_t end = i + 1;
             while (end < a->doc.line_count &&
@@ -9104,6 +9461,14 @@ static int render_preview(App* a, bool draw)
 
         int y_before = y;
         render_line(a, l, &y, draw);
+        /* The callout box closes with a little padding under its last row. */
+        if (l->callout && (i + 1 >= a->doc.line_count ||
+                           a->doc.lines[i + 1].callout != l->callout ||
+                           a->doc.lines[i + 1].callout_head)) {
+            int pad = line_step(a, a->font_body) / 3;
+            if (draw) callout_row_chrome(a, l->callout, y, pad);
+            y += pad;
+        }
         l->cached_h = y - y_before;
     }
     if (cb_open) CODE_BTN_FLUSH();
@@ -13855,6 +14220,286 @@ static bool follow_md_href(App* a, const char* href)
     if (confirm_action(a, "Open link", msg, "Open", "Cancel"))
         open_url(href);
     return true;
+}
+
+/* ------------------------- Obsidian-style links ------------------------- *
+ * [[note]], [[note#Heading]], [[#Heading]], [[folder/note]], [[alias]] and
+ * `[text](#heading-slug)` all land here. Everything is resolved on demand
+ * (a click or a hover), never per frame. */
+
+/* GitHub / Obsidian heading slug: lowercase, spaces to '-', punctuation
+ * other than '-' and '_' dropped; non-ASCII bytes kept as they are. */
+static void heading_slug(const char* s, size_t n, char* out, size_t cap)
+{
+    size_t o = 0;
+    for (size_t i = 0; i < n && o + 1 < cap; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (c >= 'A' && c <= 'Z')                    out[o++] = (char)(c + 32);
+        else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                 c == '-' || c == '_' || c >= 0x80)  out[o++] = (char)c;
+        else if (c == ' ' || c == '\t')              out[o++] = '-';
+    }
+    out[o] = 0;
+}
+
+/* Preview line of the heading `anchor` names, matched by its text (case
+ * ignored) or by its slug; -1 when the note has no such heading. */
+static long doc_heading_line(const App* a, const char* anchor)
+{
+    if (!anchor || !*anchor) return -1;
+    char want[256];
+    heading_slug(anchor, strlen(anchor), want, sizeof want);
+    for (size_t i = 0; i < a->doc.line_count; ++i) {
+        const MdLine* l = &a->doc.lines[i];
+        if (l->kind < LINE_H1 || l->kind > LINE_H6) continue;
+        const char* t = a->doc.data + l->start;
+        if (strlen(anchor) == l->len && strncasecmp(t, anchor, l->len) == 0)
+            return (long)i;
+        char got[256];
+        heading_slug(t, l->len, got, sizeof got);
+        if (got[0] && strcmp(got, want) == 0) return (long)i;
+    }
+    return -1;
+}
+
+/* Bring heading line `li` to the top of the view. Preview mode scrolls the
+ * rendered page (a few layout passes settle the row heights above it);
+ * edit mode puts the caret on the heading's source line. */
+static void jump_to_doc_line(App* a, size_t li)
+{
+    if (li >= a->doc.line_count) return;
+    nav_push_location(a);
+    if (a->edit_mode) {
+        size_t src = a->doc.src_map && a->doc.lines[li].len
+                   ? a->doc.src_map[a->doc.lines[li].start] : MD_SRC_NONE;
+        if (src != MD_SRC_NONE && src <= a->buf.len) {
+            size_t ls = src;
+            while (ls > 0 && a->buf.data[ls - 1] != '\n') ls--;
+            a->buf.cursor     = ls;
+            a->buf.sel_anchor = (long)ls;
+            ensure_cursor_visible(a);
+            bump_blink(a);
+        }
+    } else {
+        int default_lh = line_step(a, a->font_body);
+        for (int pass = 0; pass < 4; ++pass) {
+            int yy = render_frontmatter_pill(a, doc_x_left(a), 0, false);
+            for (size_t k = 0; k < li; ++k) {
+                int h = a->doc.lines[k].cached_h;
+                yy += h >= 0 ? h : default_lh;
+            }
+            int want = yy - default_lh / 2;
+            if (want < 0) want = 0;
+            if (a->scroll_y == want && pass > 0) break;
+            a->scroll_y = want;
+            /* Measures the rows now on screen and the page's height. */
+            a->doc_height_px = render_preview(a, false);
+        }
+        clamp_scroll(a);
+    }
+    nav_push_location(a);
+}
+
+static bool jump_to_heading(App* a, const char* anchor)
+{
+    long li = doc_heading_line(a, anchor);
+    if (li < 0) {
+        char msg[300];
+        snprintf(msg, sizeof msg, "no heading \"%.200s\" in this note", anchor);
+        app_notify(a, msg);
+        return false;
+    }
+    jump_to_doc_line(a, (size_t)li);
+    return true;
+}
+
+/* ---- aliases ---- */
+
+static void alias_cache_clear(App* a)
+{
+    for (size_t i = 0; i < a->alias_count; ++i) {
+        free(a->aliases[i].alias);
+        free(a->aliases[i].path);
+    }
+    a->alias_count = 0;
+    a->alias_valid = false;
+}
+
+struct AliasCollect { App* a; const char* path; };
+
+static void alias_collect_cb(const char* t, size_t n, void* ud)
+{
+    struct AliasCollect* c = ud;
+    App* a = c->a;
+    if (n == 0) return;
+    if (a->alias_count == a->alias_cap) {
+        size_t nc = a->alias_cap ? a->alias_cap * 2 : 32;
+        struct AliasEntry* ne = realloc(a->aliases, nc * sizeof *ne);
+        if (!ne) return;
+        a->aliases = ne; a->alias_cap = nc;
+    }
+    char* al = malloc(n + 1);
+    char* pa = strdup(c->path);
+    if (!al || !pa) { free(al); free(pa); return; }
+    memcpy(al, t, n); al[n] = 0;
+    a->aliases[a->alias_count++] = (struct AliasEntry){ al, pa };
+}
+
+/* Read the frontmatter of every note once (only its head: frontmatter sits
+ * at the top), collecting `aliases:` / `alias:`. */
+static void alias_cache_build(App* a)
+{
+    alias_cache_clear(a);
+    for (size_t v = 0; v < a->vault.count; ++v) {
+        const VaultItem* it = &a->vault.items[v];
+        if (it->is_dir || it->is_other || it->is_image) continue;
+        FILE* f = fopen(it->path, "rb");
+        if (!f) continue;
+        char head[8192];
+        size_t n = fread(head, 1, sizeof head, f);
+        fclose(f);
+        size_t fs, fe, bs;
+        if (!frontmatter_scan(head, n, &fs, &fe, &bs)) continue;
+        struct AliasCollect c = { a, it->path };
+        fm_each_list(head + fs, fe - fs, "aliases", true, alias_collect_cb, &c);
+        fm_each_list(head + fs, fe - fs, "alias",   true, alias_collect_cb, &c);
+    }
+    a->alias_gen   = a->vault.gen;
+    a->alias_valid = true;
+}
+
+/* Vault note a wiki-link name points at: its file name (sans .md), a
+ * vault-relative path (`folder/note`), or one of its aliases. NULL if none. */
+static const char* wiki_note_path(App* a, const char* name)
+{
+    if (!name || !*name) return NULL;
+    size_t nl = strlen(name);
+    bool has_slash = strchr(name, '/') != NULL;
+    for (size_t v = 0; v < a->vault.count; ++v) {
+        const VaultItem* it = &a->vault.items[v];
+        if (it->is_dir || it->is_other || it->is_image) continue;
+        char base[256];
+        snprintf(base, sizeof base, "%s", it->name);
+        size_t bl = strlen(base);
+        if (bl > 3 && strieq(base + bl - 3, ".md")) base[bl - 3] = 0;
+        if (strieq(base, name) || strieq(it->name, name)) return it->path;
+        if (has_slash) {
+            /* `folder/note`: the path minus .md ends with "/folder/note". */
+            const char* p = it->path;
+            size_t pl = strlen(p);
+            if (pl > 3 && strieq(p + pl - 3, ".md")) pl -= 3;
+            if (pl > nl && (p[pl - nl - 1] == '/' || p[pl - nl - 1] == '\\')) {
+                size_t k = 0;
+                for (; k < nl; ++k) {
+                    char x = p[pl - nl + k], y = name[k];
+                    if (x == '\\') x = '/';
+                    if (tolower((unsigned char)x) != tolower((unsigned char)y)) break;
+                }
+                if (k == nl) return it->path;
+            }
+        }
+    }
+    if (!a->alias_valid || a->alias_gen != a->vault.gen) alias_cache_build(a);
+    for (size_t i = 0; i < a->alias_count; ++i)
+        if (strieq(a->aliases[i].alias, name)) return a->aliases[i].path;
+    return NULL;
+}
+
+/* Split `note#Heading` (or `note^block`, which opens the note) into its note
+ * and heading parts. */
+static void wiki_split(const char* target, char* note, size_t ncap,
+                       const char** heading)
+{
+    const char* h = strchr(target, '#');
+    const char* b = strchr(target, '^');
+    const char* cut = h ? h : b;
+    if (b && h && b < h) cut = b;
+    size_t n = cut ? (size_t)(cut - target) : strlen(target);
+    if (n >= ncap) n = ncap - 1;
+    memcpy(note, target, n);
+    while (n > 0 && note[n - 1] == ' ') n--;
+    note[n] = 0;
+    *heading = (h && cut == h) ? h + 1 : NULL;
+}
+
+/* Tooltip text for hovering a wiki link; returns true when it resolves. */
+static bool wiki_describe(App* a, const char* target, char* out, size_t cap)
+{
+    char note[256]; const char* heading;
+    wiki_split(target, note, sizeof note, &heading);
+    if (!note[0]) {
+        if (heading && doc_heading_line(a, heading) >= 0) {
+            snprintf(out, cap, "Jump to heading -- %.200s", heading);
+            return true;
+        }
+        snprintf(out, cap, "No heading \"%.200s\" in this note", heading ? heading : "");
+        return false;
+    }
+    const char* p = wiki_note_path(a, note);
+    if (p) {
+        if (heading) snprintf(out, cap, "Open -- %.180s > %.60s", p, heading);
+        else         snprintf(out, cap, "Open -- %.220s", p);
+        return true;
+    }
+    snprintf(out, cap, "[[%.180s]] -- no such note yet; click to create it", note);
+    return false;
+}
+
+/* A note name is safe as a file name (no separators, no reserved chars). */
+static bool note_name_ok(const char* s)
+{
+    if (!*s || *s == '.') return false;
+    for (const char* p = s; *p; ++p)
+        if (strchr("<>:\"/\\|?*", *p) || (unsigned char)*p < 0x20) return false;
+    return true;
+}
+
+/* Follow a wiki-link target. A missing note is offered for creation at the
+ * vault root, as Obsidian does. */
+static void wiki_follow(App* a, const char* target)
+{
+    char note[256]; const char* heading;
+    wiki_split(target, note, sizeof note, &heading);
+    if (!note[0]) {                         /* [[#Heading]]: this note */
+        if (heading) jump_to_heading(a, heading);
+        return;
+    }
+    const char* p = wiki_note_path(a, note);
+    char path[1024];
+    if (!p) {
+        if (!note_name_ok(note) || !a->vault.dir || !*a->vault.dir) {
+            char msg[320];
+            snprintf(msg, sizeof msg, "no note matches [[%.200s]]", note);
+            app_notify(a, msg);
+            return;
+        }
+        char msg[400];
+        snprintf(msg, sizeof msg,
+                 "There is no note called \"%.200s\" yet.\nCreate it in the vault folder?",
+                 note);
+        if (!confirm_action(a, "Create note", msg, "Create", "Cancel")) return;
+        snprintf(path, sizeof path, "%s/%s.md", a->vault.dir, note);
+        FILE* f = fopen(path, "rb");
+        if (f) fclose(f);
+        else if ((f = fopen(path, "wb")) != NULL) {
+            fprintf(f, "# %s\n\n", note);
+            fclose(f);
+        } else {
+            app_notify(a, "could not create the note");
+            return;
+        }
+        app_vault_rescan(a);
+        p = path;
+    } else {
+        snprintf(path, sizeof path, "%s", p);
+        p = path;
+    }
+    bool same = a->note_path && strcmp(a->note_path, p) == 0;
+    if (!same) {
+        if (!confirm_discard(a)) return;
+        if (load_note(a, p) != 0) return;
+    }
+    if (heading) jump_to_heading(a, heading);
 }
 
 static int path_is_dir(const char* p);
@@ -20722,6 +21367,7 @@ static int save_note_with_eol(App* a, const char* path)
      * replace the picture with text. Every save path lands here, including
      * plugins' descry.save, which skips action_save's own check. */
     if (a->viewing_image) return -1;
+    a->alias_valid = false;          /* the note's `aliases:` may have changed */
     int policy = a->cfg_line_endings;
     if (policy == 0) policy = buf_detect_line_endings(&a->buf);
 
@@ -25090,7 +25736,14 @@ static void app_event(App* a, const SDL_Event* e)
                         MdLink* lk = &a->doc.links[li];
                         if (h->byte_start < lk->start ||
                             h->byte_start >= lk->end) continue;
-                        if (href_is_local_md(lk->href)) {
+                        if (lk->href && lk->href[0] == '#') {
+                            bool ok = doc_heading_line(a, lk->href + 1) >= 0;
+                            snprintf(a->tip_text, sizeof a->tip_text,
+                                     ok ? "Jump to heading -- %.220s"
+                                        : "No heading \"%.200s\" in this note",
+                                     lk->href + 1);
+                            a->tip_broken = !ok;
+                        } else if (href_is_local_md(lk->href)) {
                             char full[1024];
                             if (resolve_local_md(a, lk->href,
                                                  full, sizeof full)) {
@@ -25131,36 +25784,9 @@ static void app_event(App* a, const SDL_Event* e)
                             MdWiki* wk = &a->doc.wikis[wi];
                             if (h->byte_start < wk->start ||
                                 h->byte_start >= wk->end) continue;
-                            char target[256];
-                            size_t n = wk->name_len < sizeof target - 1
-                                        ? wk->name_len : sizeof target - 1;
-                            memcpy(target, a->doc.data + wk->name_start, n);
-                            target[n] = 0;
-                            const char* found = NULL;
-                            for (size_t v = 0; v < a->vault.count; ++v) {
-                                if (a->vault.items[v].is_dir ||
-                                    a->vault.items[v].is_other) continue;
-                                char base[256];
-                                snprintf(base, sizeof base, "%s",
-                                         a->vault.items[v].name);
-                                size_t bl = strlen(base);
-                                if (bl > 3 && strieq(base + bl - 3, ".md"))
-                                    base[bl - 3] = 0;
-                                if (strieq(base, target)) {
-                                    found = a->vault.items[v].path;
-                                    break;
-                                }
-                            }
-                            if (found) {
-                                snprintf(a->tip_text, sizeof a->tip_text,
-                                         "Open -- %.220s", found);
-                                a->tip_broken = false;
-                            } else {
-                                snprintf(a->tip_text, sizeof a->tip_text,
-                                         "[[%.180s]] -- no matching note",
-                                         target);
-                                a->tip_broken = true;
-                            }
+                            a->tip_broken = !wiki_describe(a,
+                                wk->target ? wk->target : "",
+                                a->tip_text, sizeof a->tip_text);
                             resolved = true;
                             break;
                         }
@@ -26177,6 +26803,15 @@ static void app_event(App* a, const SDL_Event* e)
                             e->button.x >= h->rect.x + h->rect.w ||
                             e->button.y < h->rect.y ||
                             e->button.y >= h->rect.y + h->rect.h) continue;
+                        if (h->kind == HIT_CALLOUT) {
+                            /* Fold / unfold a `[!kind]-` / `[!kind]+`. */
+                            if (h->byte_start < a->doc.line_count) {
+                                MdLine* hl = &a->doc.lines[h->byte_start];
+                                hl->callout_fold = hl->callout_fold == '-' ? '+' : '-';
+                            }
+                            handled = 1;
+                            goto out_of_hits;
+                        }
                         if (h->kind == HIT_TASK) {
                             /* Toggle the byte: ' ' ↔ 'x' (preserve 'X'). */
                             size_t off = h->byte_start;
@@ -26187,10 +26822,24 @@ static void app_event(App* a, const SDL_Event* e)
                                 else if (*p == 'X') *p = ' ';
                                 a->buf.dirty = true;
                                 buffer_undo_break(&a->buf);
-                                md_doc_free(&a->doc);
-                                md_doc_parse(a->buf.data, a->buf.len, &a->doc);
+                                /* reparse_preview skips the frontmatter and
+                                 * maps offsets back into the buffer. */
+                                reparse_preview(a);
                                 update_window_title(a);
                             }
+                            handled = 1;
+                            goto out_of_hits;
+                        }
+                        /* `[text](#heading)` jumps within the note on a
+                         * plain click: it never leaves Descry. */
+                        for (size_t li = 0; li < a->doc.link_count; ++li) {
+                            MdLink* lk = &a->doc.links[li];
+                            if (h->byte_start < lk->start ||
+                                h->byte_start >= lk->end) continue;
+                            if (!lk->href || lk->href[0] != '#') break;
+                            char anchor[256];
+                            snprintf(anchor, sizeof anchor, "%s", lk->href + 1);
+                            jump_to_heading(a, anchor);
                             handled = 1;
                             goto out_of_hits;
                         }
@@ -26225,31 +26874,10 @@ static void app_event(App* a, const SDL_Event* e)
                             MdWiki* wk = &a->doc.wikis[wi];
                             if (h->byte_start < wk->start ||
                                 h->byte_start >= wk->end) continue;
-                            char target[256];
-                            size_t n = wk->name_len < sizeof target - 1
-                                        ? wk->name_len : sizeof target - 1;
-                            memcpy(target, a->doc.data + wk->name_start, n);
-                            target[n] = 0;
-                            /* Find a vault item whose basename (sans .md)
-                             * matches the wiki target, case-insensitively. */
-                            for (size_t v = 0; v < a->vault.count; ++v) {
-                                if (a->vault.items[v].is_dir ||
-                                    a->vault.items[v].is_other) continue;
-                                char base[256];
-                                snprintf(base, sizeof base, "%s",
-                                         a->vault.items[v].name);
-                                size_t bl = strlen(base);
-                                if (bl > 3 && strieq(base + bl - 3, ".md"))
-                                    base[bl - 3] = 0;
-                                if (strieq(base, target)) {
-                                    if (!confirm_discard(a)) goto wiki_done;
-                                    load_note(a, a->vault.items[v].path);
-                                    goto wiki_done;
-                                }
-                            }
-                            fprintf(stderr,
-                                "wiki: no vault item matches [[%s]]\n", target);
-                            wiki_done:
+                            char target[512];
+                            snprintf(target, sizeof target, "%s",
+                                     wk->target ? wk->target : "");
+                            wiki_follow(a, target);
                             handled = 1;
                             goto out_of_hits;
                         }

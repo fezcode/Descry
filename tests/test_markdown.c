@@ -258,6 +258,105 @@ static void test_image_embeds(void)
     assert(!md_has_image_ext("png", 3) && !md_has_image_ext("note.md", 7));
 }
 
+/* Rendered text of line i, NUL-terminated. */
+static void line_text(const MdDoc* d, size_t i, char* out, size_t cap)
+{
+    size_t n = d->lines[i].len;
+    if (n >= cap) n = cap - 1;
+    memcpy(out, d->data + d->lines[i].start, n);
+    out[n] = 0;
+}
+
+static void test_wiki_display(void)
+{
+    MdDoc d = parse("See [[Some Note|the alias]] and [[Other]] and [[#Head]] "
+                    "and [[N#Sub]].\n");
+    char t[200]; line_text(&d, 0, t, sizeof t);
+    assert(strcmp(t, "See the alias and Other and Head and N#Sub.") == 0);
+    assert(d.wiki_count == 4);
+    assert(strcmp(d.wikis[0].target, "Some Note") == 0);
+    assert(strcmp(d.wikis[1].target, "Other") == 0);
+    assert(strcmp(d.wikis[2].target, "#Head") == 0);
+    assert(strcmp(d.wikis[3].target, "N#Sub") == 0);
+    /* The recorded range covers exactly the shown text, all link-styled. */
+    assert(memcmp(d.data + d.wikis[0].start, "the alias", 9) == 0);
+    assert(d.wikis[0].end - d.wikis[0].start == 9);
+    for (size_t b = d.wikis[0].start; b < d.wikis[0].end; ++b)
+        assert(d.style[b] & STYLE_LINK);
+    md_doc_free(&d);
+
+    /* Inline code keeps its brackets. */
+    d = parse("Code `[[x]]` stays.\n");
+    line_text(&d, 0, t, sizeof t);
+    assert(strcmp(t, "Code [[x]] stays.") == 0);
+    assert(d.wiki_count == 0);
+    md_doc_free(&d);
+}
+
+static void test_highlight(void)
+{
+    MdDoc d = parse("A ==marked bit== here, a == b, and `==code==`.\n");
+    char t[200]; line_text(&d, 0, t, sizeof t);
+    assert(strcmp(t, "A marked bit here, a == b, and ==code==.") == 0);
+    const char* m = strstr(d.data, "marked bit");
+    for (size_t k = 0; k < 10; ++k)
+        assert(d.style[(m - d.data) + k] & STYLE_HIGHLIGHT);
+    assert(!(d.style[(m - d.data) + 10] & STYLE_HIGHLIGHT));
+    md_doc_free(&d);
+}
+
+static void test_comments(void)
+{
+    MdDoc d = parse("Keep %%drop this%% me.\n\n%%\nwhole hidden\nparagraph\n%%\n\nAfter #tag\n");
+    char t[200]; line_text(&d, 0, t, sizeof t);
+    assert(strcmp(t, "Keep  me.") == 0);
+    size_t texts = 0;
+    for (size_t i = 0; i < d.line_count; ++i) {
+        if (d.lines[i].kind == LINE_BLANK) continue;
+        line_text(&d, i, t, sizeof t);
+        assert(!strstr(t, "hidden"));
+        texts++;
+    }
+    assert(texts == 2);
+    assert(d.tag_count == 1);              /* tags after the cut still resolve */
+    md_doc_free(&d);
+
+    d = parse("Lone 50%% literal.\n");
+    line_text(&d, 0, t, sizeof t);
+    assert(strcmp(t, "Lone 50%% literal.") == 0);
+    md_doc_free(&d);
+}
+
+static void test_callouts(void)
+{
+    MdDoc d = parse("> [!warning]- Be careful\n> Body text here.\n> - item\n\n"
+                    "> [!tip]\n> Just body.\n\n> plain quote\n");
+    char t[200];
+    size_t i = 0;
+    assert(d.lines[i].callout == CALLOUT_WARNING && d.lines[i].callout_head);
+    assert(d.lines[i].callout_fold == '-');
+    line_text(&d, i, t, sizeof t); assert(strcmp(t, "Be careful") == 0);
+    i++;
+    assert(d.lines[i].callout == CALLOUT_WARNING && !d.lines[i].callout_head);
+    assert(d.lines[i].kind == LINE_NORMAL);
+    line_text(&d, i, t, sizeof t); assert(strcmp(t, "Body text here.") == 0);
+    i++;
+    assert(d.lines[i].callout == CALLOUT_WARNING);
+    line_text(&d, i, t, sizeof t); assert(strcmp(t, "item") == 0);
+    i++;
+    assert(d.lines[i].kind == LINE_BLANK && d.lines[i].callout == 0);
+    i++;
+    assert(d.lines[i].callout == CALLOUT_TIP && d.lines[i].callout_head);
+    line_text(&d, i, t, sizeof t); assert(strcmp(t, "Tip") == 0);
+    i++;
+    line_text(&d, i, t, sizeof t); assert(strcmp(t, "Just body.") == 0);
+    i++;
+    assert(d.lines[i].kind == LINE_BLANK);
+    i++;
+    assert(d.lines[i].kind == LINE_QUOTE && d.lines[i].callout == 0);
+    md_doc_free(&d);
+}
+
 int main(void)
 {
     test_image_embeds();
@@ -270,6 +369,10 @@ int main(void)
     test_paragraphs_stay_separate();
     test_name_length_cap();
     test_wiki_links_still_parse();
+    test_wiki_display();
+    test_highlight();
+    test_comments();
+    test_callouts();
     printf("test_markdown: all passed\n");
     return 0;
 }

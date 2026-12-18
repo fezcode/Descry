@@ -44,7 +44,19 @@ typedef enum {
     STYLE_LINK   = 1 << 4,
     STYLE_MATH   = 1 << 5,   /* inline/display `$…$` LaTeX-math span */
     STYLE_TAG    = 1 << 6,   /* `#tag` span */
+    STYLE_HIGHLIGHT = 1 << 7,/* `==highlight==` span (markers hidden) */
 } StyleFlags;
+
+/* Obsidian callout kinds, `> [!note] Title`. Aliases fold onto these
+ * (summary/tldr -> ABSTRACT, hint/important -> TIP, ...); an unknown kind
+ * shows as NOTE. 0 means "not a callout". */
+typedef enum {
+    CALLOUT_NONE = 0,
+    CALLOUT_NOTE, CALLOUT_ABSTRACT, CALLOUT_INFO, CALLOUT_TODO, CALLOUT_TIP,
+    CALLOUT_SUCCESS, CALLOUT_QUESTION, CALLOUT_WARNING, CALLOUT_FAILURE,
+    CALLOUT_DANGER, CALLOUT_BUG, CALLOUT_EXAMPLE, CALLOUT_QUOTE,
+    CALLOUT_KIND_COUNT
+} CalloutKind;
 
 typedef struct {
     LineKind kind;
@@ -68,6 +80,14 @@ typedef struct {
      * and the delimiter '.' or ')'. 0 for bullets and continuation lines. */
     int      list_num;
     char     list_delim;
+    /* Callout membership: every line of a `> [!kind]` block carries its
+     * CalloutKind. The title row has callout_head set (its text is the
+     * title, or the kind's name when none was written); the body rows are
+     * re-kinded LINE_NORMAL / LINE_LIST etc. so they read as body text.
+     * callout_fold is '+' / '-' when the marker carried one, else 0. */
+    unsigned char callout;
+    unsigned char callout_head;
+    char          callout_fold;
 } MdLine;
 
 /* `[[note-name]]` Obsidian-style wiki link found in the text. The full byte
@@ -78,6 +98,11 @@ typedef struct {
     size_t end;         /* byte offset just past the second ']'          */
     size_t name_start;  /* start of the inner name (after `[[`)          */
     size_t name_len;    /* length of inner name                          */
+    /* The link's target as written, `note` or `note#Heading` (the `|alias`
+     * part dropped), heap-allocated. The rendered text shows only the alias
+     * (or the target) without the brackets, so resolve through this rather
+     * than through name_start/name_len, which now cover the display text. */
+    char*  target;
 } MdWiki;
 
 /* Longest tag name (bytes) a `#tag` span may carry. */

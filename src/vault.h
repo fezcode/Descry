@@ -20,6 +20,7 @@ typedef struct {
     size_t     cap;
     int        selected;   /* index of currently-open file, -1 if none */
     char*      dir;        /* root of the vault                        */
+    unsigned   gen;        /* bumped by every vault_scan (cache key)    */
 } Vault;
 
 void   vault_init  (Vault* v);

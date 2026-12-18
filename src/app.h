@@ -696,6 +696,27 @@ typedef struct {
     char     fm_title[160];
     char     fm_tags_csv[400];     /* space-separated tag names */
 
+    /* Every top-level `key: value` of the frontmatter, in source order, for
+     * the preview's properties table. A list value (`[a, b]` or `- a` lines)
+     * keeps its items separated by '\x1f'. */
+    struct FmProp {
+        char key[48];
+        char val[512];
+        bool list;
+    }        fm_props[24];
+    int      fm_prop_count;
+
+    /* Frontmatter `aliases` of every note in the vault, so `[[alias]]`
+     * resolves like Obsidian's. Built on first need; dropped when the vault
+     * is rescanned (Vault.gen) or a note is saved. */
+    struct AliasEntry {
+        char* alias;
+        char* path;
+    }*       aliases;
+    size_t   alias_count, alias_cap;
+    unsigned alias_gen;
+    bool     alias_valid;
+
     /* Hit-test rects for the frontmatter tag chips, populated during
      * render_frontmatter_pill so the click handler can pivot a chip click
      * to a vault search for that tag. Capped at 16 chips per note. */
