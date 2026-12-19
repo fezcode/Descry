@@ -211,6 +211,98 @@ static void test_tables(void)
     assert(lineops_table_from_text("just words\nhere", 15) == NULL);
 }
 
+static void is(const char* want, size_t cursor)
+{
+    assert(B.len == strlen(want) && memcmp(B.data, want, B.len) == 0);
+    assert(B.cursor == cursor);
+}
+
+/* Ctrl+Backspace / Ctrl+Delete. */
+static void test_word_delete(void)
+{
+    set("one two  three", 14);
+    buffer_delete_word_left(&B);  is("one two  ", 9);
+    buffer_delete_word_left(&B);  is("one ", 4);
+    buffer_undo(&B);              is("one two  ", 9);   /* a step each */
+    buffer_undo(&B);              is("one two  three", 14);
+    buffer_redo(&B);              is("one two  ", 9);
+
+    set("one two  three", 3);
+    buffer_delete_word_right(&B); is("one  three", 3);
+    buffer_undo(&B);              is("one two  three", 3);
+
+    set("a \xc5\x9f" "eker", 8);      /* UTF-8 letters belong to the word */
+    buffer_delete_word_left(&B);  is("a ", 2);
+
+    set("ab\ncd", 3);             /* a newline is its own stop */
+    buffer_delete_word_left(&B);  is("abcd", 2);
+    set("ab\ncd", 2);
+    buffer_delete_word_right(&B); is("abcd", 2);
+
+    set("ab", 0);
+    buffer_delete_word_left(&B);  is("ab", 0);
+    set("ab", 2);
+    buffer_delete_word_right(&B); is("ab", 2);
+
+    set("one two", 0);            /* a selection goes instead of a word */
+    sel(1, 5);
+    buffer_delete_word_left(&B);  is("owo", 1);
+
+    set("ab\ncd ef", 6);
+    buffer_delete_line_start(&B); is("ab\nef", 3);
+    buffer_undo(&B);              is("ab\ncd ef", 6);
+}
+
+static void test_line_commands(void)
+{
+    set("one\ntwo\nthree", 5);
+    assert(lineops_delete(&B));   is("one\nthree", 5);   /* column kept */
+    buffer_undo(&B);              assert(B.len == 13);   /* one step */
+    set("one\ntwo", 6);
+    assert(lineops_delete(&B));   is("one", 2);
+    set("a\r\nb", 3);
+    assert(lineops_delete(&B));   is("a", 0);
+    set("abc\n\xc5\x9f", 1);      /* never lands inside a character */
+    assert(lineops_delete(&B));   is("\xc5\x9f", 0);
+    set("a\nb\nc", 0); sel(0, 3);
+    assert(lineops_delete(&B));   is("c", 1);
+    set("", 0);
+    assert(!lineops_delete(&B));
+
+    size_t lo, hi;
+    set("one\ntwo\nthree", 5);
+    lineops_select_line(&B); buffer_get_selection(&B, &lo, &hi);
+    assert(lo == 4 && hi == 8);
+    lineops_select_line(&B); buffer_get_selection(&B, &lo, &hi);
+    assert(lo == 4 && hi == 13);
+    lineops_select_line(&B); buffer_get_selection(&B, &lo, &hi);
+    assert(lo == 4 && hi == 13);
+
+    set("  one\ntwo", 3);
+    lineops_insert_line(&B, +1);  is("  one\n  \ntwo", 8);
+    buffer_undo(&B);              assert(B.len == 9);
+    buffer_set_cursor(&B, 3, false);
+    lineops_insert_line(&B, -1);  is("  \n  one\ntwo", 2);
+    set("a\r\nb", 0);
+    lineops_insert_line(&B, +1);  is("a\r\n\r\nb", 3);
+    set("", 0);
+    lineops_insert_line(&B, +1);  is("\n", 1);
+
+    set("one  \n  two\nthree", 1);
+    assert(lineops_join(&B));     is("one two\nthree", 3);
+    set("a\r\nb\r\nc\r\nd", 0); sel(0, 7);
+    assert(lineops_join(&B));     is("a b c\r\nd", 3);
+    buffer_undo(&B);              assert(B.len == 10);   /* one step */
+    set("a\n\nb", 0);
+    assert(lineops_join(&B));     is("a\nb", 1);
+    set("only", 2);
+    assert(!lineops_join(&B));    is("only", 2);
+
+    set("ab cd\r\nef", 2);
+    buffer_delete_line_end(&B);   is("ab\r\nef", 2);
+    buffer_delete_line_end(&B);   is("ab\r\nef", 2);
+}
+
 int main(void)
 {
     buffer_init(&B);
@@ -221,6 +313,8 @@ int main(void)
     test_link();
     test_queries();
     test_tables();
+    test_word_delete();
+    test_line_commands();
     buffer_free(&B);
     printf("lineops: all tests passed\n");
     return 0;

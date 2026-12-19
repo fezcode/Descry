@@ -482,6 +482,11 @@ motions the platform reserves it for.
 | Move line up / down   | Alt+Up / Alt+Down |
 | Duplicate line        | Shift+Alt+Down (Shift+Alt+Up: above) |
 | Indent / outdent      | Tab / Shift+Tab (lists and selections) |
+| Delete word           | Ctrl+Backspace / Ctrl+Delete (macOS: Option) |
+| Delete / select / join line | Ctrl+Shift+K / Ctrl+L / Ctrl+J |
+| New line below / above | Alt+Enter / Shift+Alt+Enter |
+| Jump by word / paragraph | Ctrl+Left, Right / Ctrl+Up, Down (Shift selects) |
+| Start / end of note   | Ctrl+Home / Ctrl+End (Shift selects) |
 | Zoom in / out / reset | Ctrl+= / Ctrl+- / Ctrl+0, or Ctrl+wheel |
 | Reopen closed tab     | Ctrl+Shift+T      |
 | Toggle word wrap      | Alt+Z             |

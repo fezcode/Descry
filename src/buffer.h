@@ -78,6 +78,12 @@ void buffer_insert         (Buffer* b, const char* utf8, size_t n);
 void buffer_delete_back    (Buffer* b);
 void buffer_delete_forward (Buffer* b);
 void buffer_delete_selection(Buffer* b);
+/* Delete from the cursor to where the matching word / line jump would land
+ * (or just the selection, when there is one). Each call is one undo step. */
+void buffer_delete_word_left (Buffer* b);
+void buffer_delete_word_right(Buffer* b);
+void buffer_delete_line_start(Buffer* b);
+void buffer_delete_line_end  (Buffer* b);
 
 void buffer_undo(Buffer* b);
 void buffer_redo(Buffer* b);

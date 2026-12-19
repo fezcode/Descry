@@ -152,6 +152,111 @@ bool lineops_duplicate(Buffer* b, int dir)
     return true;
 }
 
+/* ---- delete / select / insert / join ------------------------------------- */
+
+bool lineops_delete(Buffer* b)
+{
+    if (b->len == 0) return false;
+    size_t ls, le;
+    lo_block(b, &ls, &le);
+    size_t col  = b->cursor - lo_line_start(b, b->cursor);
+    size_t from = ls, to = le;
+    if (le < b->len) {
+        to = le + 1;
+    } else if (ls > 0) {        /* last line: its break is the one before it */
+        from = ls - 1;
+        if (from > 0 && b->data[from - 1] == '\r') from--;
+    }
+    buffer_group_begin(b);
+    lo_replace(b, from, to, NULL, 0);
+    buffer_group_end(b);
+
+    size_t s = lo_line_start(b, b->cursor), e = lo_line_end(b, s);
+    if (e > s && b->data[e - 1] == '\r') e--;
+    size_t pos = col < e - s ? s + col : e;
+    while (pos > s && pos < b->len &&
+           ((unsigned char)b->data[pos] & 0xC0) == 0x80) pos--;
+    buffer_set_cursor(b, pos, false);
+    return true;
+}
+
+void lineops_select_line(Buffer* b)
+{
+    size_t ls, le;
+    lo_block(b, &ls, &le);
+    size_t end = le < b->len ? le + 1 : le;
+    if (buffer_has_selection(b)) {
+        size_t lo, hi;
+        buffer_get_selection(b, &lo, &hi);
+        if (lo == ls && hi == end && end < b->len) {
+            end = lo_line_end(b, end);
+            if (end < b->len) end++;
+        }
+    }
+    lo_select(b, (long)ls, end);
+}
+
+void lineops_insert_line(Buffer* b, int dir)
+{
+    size_t ls, le;
+    lo_block(b, &ls, &le);
+    size_t ref = dir > 0 ? lo_line_start(b, le) : ls;    /* line to copy from */
+    size_t ind = ref;
+    while (ind < b->len && (b->data[ind] == ' ' || b->data[ind] == '\t')) ind++;
+    size_t in  = ind - ref;
+    size_t re  = lo_line_end(b, ref);
+    bool   cr  = re > ref && b->data[re - 1] == '\r';
+    char*  out = malloc(in + 2);
+    if (!out) return;
+    size_t n = 0, at, caret;
+    if (dir > 0) {
+        if (cr) out[n++] = '\r';
+        out[n++] = '\n';
+        memcpy(out + n, b->data + ref, in); n += in;
+        at    = le - cr;
+        caret = at + n;
+    } else {
+        memcpy(out, b->data + ref, in); n = in;
+        if (cr) out[n++] = '\r';
+        out[n++] = '\n';
+        at    = ls;
+        caret = ls + in;
+    }
+    buffer_group_begin(b);
+    lo_replace(b, at, at, out, n);
+    buffer_group_end(b);
+    free(out);
+    buffer_set_cursor(b, caret, false);
+}
+
+bool lineops_join(Buffer* b)
+{
+    size_t ls, le;
+    lo_block(b, &ls, &le);
+    size_t joins = 0;
+    for (size_t i = ls; i < le; ++i) if (b->data[i] == '\n') joins++;
+    if (joins == 0) joins = 1;
+    if (le >= b->len && lo_line_start(b, le) == ls) return false;
+
+    size_t pos = ls;
+    buffer_group_begin(b);
+    while (joins-- > 0) {
+        size_t e = lo_line_end(b, pos);
+        if (e >= b->len) break;
+        size_t from = e, to = e + 1;
+        while (from > ls && (b->data[from - 1] == ' ' || b->data[from - 1] == '\t' ||
+                             b->data[from - 1] == '\r')) from--;
+        while (to < b->len && (b->data[to] == ' ' || b->data[to] == '\t')) to++;
+        bool gap = from > ls && to < b->len &&
+                   b->data[to] != '\n' && b->data[to] != '\r';
+        lo_replace(b, from, to, " ", gap ? 1 : 0);
+        pos = from;
+    }
+    buffer_group_end(b);
+    buffer_set_cursor(b, pos, false);
+    return true;
+}
+
 /* ---- indent / outdent ---------------------------------------------------- */
 
 /* Starts of the lines in the block, top to bottom. Caller frees. */

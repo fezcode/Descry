@@ -170,8 +170,10 @@ enum ClickHitKind { HIT_WIKI, HIT_TASK, HIT_CALLOUT };  /* CALLOUT: byte_start =
  * through KMOD_PRIMARY for the same reason. */
 #if defined(__APPLE__)
 #  define KMOD_PRIMARY KMOD_GUI
+#  define KMOD_WORD    KMOD_ALT    /* Option: word jumps and deletes */
 #else
 #  define KMOD_PRIMARY KMOD_CTRL
+#  define KMOD_WORD    KMOD_CTRL
 #endif
 
 /* Forward decl: user-keybinding loader, called from app_init early. */
@@ -4617,6 +4619,20 @@ static int input_word_right(const char* buf, int len, int cursor)
     while (i < len &&  input_is_wordboundary(buf[i])) i++;
     while (i < len && !input_is_wordboundary(buf[i])) i++;
     return i;
+}
+
+/* Backspace in a search box that only edits at its end: drops the last
+ * character, or the last word. Returns the new length. */
+static size_t query_backspace(char* q, size_t len, bool word)
+{
+    if (len == 0) return 0;
+    if (word) {
+        len = (size_t)input_word_left(q, (int)len);
+    } else {
+        do { len--; } while (len > 0 && ((unsigned char)q[len] & 0xC0) == 0x80);
+    }
+    q[len] = 0;
+    return len;
 }
 
 /* Returns true if the keystroke was consumed. Handles selection-aware
@@ -16832,7 +16848,7 @@ static void render_dnd_ghost(App* a)
 /* User-defined keybindings table. Loaded from the cfg's `keybindings` key
  * at startup, mutated by the keybindings overlay, and persisted on save. */
 typedef struct { char keystr[40]; char action[32]; } UserKeybind;
-static UserKeybind g_user_kbinds[64];
+static UserKeybind g_user_kbinds[128];
 static int         g_user_kbind_count;
 
 /* Find a user-bound keystr; returns the action, or NULL. */
@@ -18822,7 +18838,7 @@ static void render_themes(App* a)
 
 /* Keys while the grid is up. Everything is swallowed so nothing reaches
  * the Settings panel underneath or the editor behind it. */
-static void themes_key(App* a, SDL_Keycode k)
+static void themes_key(App* a, SDL_Keycode k, Uint16 mod)
 {
     int n = a->themes_vis_n;
     if (k == SDLK_ESCAPE) { themes_close(a, false); return; }
@@ -18832,10 +18848,8 @@ static void themes_key(App* a, SDL_Keycode k)
     }
     if (k == SDLK_BACKSPACE) {
         if (a->themes_qlen > 0) {
-            size_t q = a->themes_qlen - 1;
-            while (q > 0 && ((unsigned char)a->themes_q[q] & 0xC0) == 0x80) q--;
-            a->themes_qlen = q;
-            a->themes_q[q] = 0;
+            a->themes_qlen = query_backspace(a->themes_q, a->themes_qlen,
+                                             (mod & KMOD_WORD) != 0);
             themes_refilter(a);
         }
         return;
@@ -20994,7 +21008,7 @@ typedef struct {
     const char*  header_text;
 } KbindLayoutRow;
 
-#define KBIND_MAX_ROWS 96
+#define KBIND_MAX_ROWS 256
 static KbindLayoutRow g_kbind_layout[KBIND_MAX_ROWS];
 static int            g_kbind_layout_count;
 static int            g_kbind_content_h;     /* total y-extent of all rows */
@@ -21098,7 +21112,7 @@ static void keybind_ensure_selected_visible(App* a)
         }
     }
     if (sel_y < 0) return;
-    if (sel_y < rows_top)            a->keybind_scroll += rows_top - sel_y;
+    if (sel_y < rows_top)            a->keybind_scroll -= rows_top - sel_y;
     if (sel_y + sel_h > rows_bot)    a->keybind_scroll += (sel_y + sel_h) - rows_bot;
     if (a->keybind_scroll < 0) a->keybind_scroll = 0;
 }
@@ -23571,12 +23585,13 @@ static void cmdp_collect(App* a)
 {
     a->cmdp_entry_count = 0;
     for (int i = 0; ACTIONS[i].name; ++i) {
+        if (strcmp(ACTIONS[i].category, "Cursor") == 0) continue;
         cmdp_entries_reserve(a, 1);
         struct CmdEntry* e = &a->cmdp_entries[a->cmdp_entry_count++];
         snprintf(e->name,     sizeof e->name,     "%s", ACTIONS[i].name);
         snprintf(e->category, sizeof e->category, "%s", ACTIONS[i].category);
         cmdp_pretty_label(ACTIONS[i].name, e->label, sizeof e->label);
-        const char* ks = user_kbind_keystr_for_action(ACTIONS[i].name);
+        const char* ks = current_keystr_for(ACTIONS[i].name);
         if (ks && *ks) keystr_pretty(ks, e->shortcut, sizeof e->shortcut);
         else           e->shortcut[0] = 0;
         e->fn        = (void(*)(void*))ACTIONS[i].fn;
@@ -25644,6 +25659,34 @@ static void action_move_line_down(App* a)    { if (edit_ready(a) && lineops_move
 static void action_duplicate_line(App* a)    { if (edit_ready(a) && lineops_duplicate(&a->buf, +1)) edit_done(a); }
 static void action_duplicate_line_up(App* a) { if (edit_ready(a) && lineops_duplicate(&a->buf, -1)) edit_done(a); }
 
+/* Whole-line and word edits. */
+static void action_delete_line(App* a)       { if (edit_ready(a) && lineops_delete(&a->buf)) edit_done(a); }
+static void action_join_lines(App* a)        { if (edit_ready(a) && lineops_join(&a->buf)) edit_done(a); }
+static void action_select_line(App* a)       { if (edit_ready(a)) { lineops_select_line(&a->buf); edit_done(a); } }
+static void action_insert_line_below(App* a) { if (edit_ready(a)) { lineops_insert_line(&a->buf, +1); edit_done(a); } }
+static void action_insert_line_above(App* a) { if (edit_ready(a)) { lineops_insert_line(&a->buf, -1); edit_done(a); } }
+static void action_delete_word_left(App* a)  { if (edit_ready(a)) { buffer_delete_word_left (&a->buf); edit_done(a); } }
+static void action_delete_word_right(App* a) { if (edit_ready(a)) { buffer_delete_word_right(&a->buf); edit_done(a); } }
+static void action_delete_to_line_start(App* a) { if (edit_ready(a)) { buffer_delete_line_start(&a->buf); edit_done(a); } }
+static void action_delete_to_line_end(App* a)   { if (edit_ready(a)) { buffer_delete_line_end  (&a->buf); edit_done(a); } }
+
+/* Caret jumps, and the same jumps extending the selection. */
+#define CARET_ACTION(name, move, select) \
+    static void action_##name(App* a) { if (edit_ready(a)) { move(&a->buf, select); edit_done(a); } }
+CARET_ACTION(word_left, buffer_move_word_left, false)
+CARET_ACTION(word_right, buffer_move_word_right, false)
+CARET_ACTION(paragraph_up, buffer_move_para_up, false)
+CARET_ACTION(paragraph_down, buffer_move_para_down, false)
+CARET_ACTION(doc_start, buffer_move_doc_start, false)
+CARET_ACTION(doc_end, buffer_move_doc_end, false)
+CARET_ACTION(select_word_left, buffer_move_word_left, true)
+CARET_ACTION(select_word_right, buffer_move_word_right, true)
+CARET_ACTION(select_paragraph_up, buffer_move_para_up, true)
+CARET_ACTION(select_paragraph_down, buffer_move_para_down, true)
+CARET_ACTION(select_to_start, buffer_move_doc_start, true)
+CARET_ACTION(select_to_end, buffer_move_doc_end, true)
+#undef CARET_ACTION
+
 /* ---- zoom ---- */
 
 static void zoom_set(App* a, int z)
@@ -26722,12 +26765,36 @@ static const ActionEntry ACTIONS[] = {
     { "move_line_down",  "Edit",       action_move_line_down  },
     { "duplicate_line",  "Edit",       action_duplicate_line  },
     { "duplicate_line_up","Edit",      action_duplicate_line_up },
+    { "delete_line", "Edit", action_delete_line },
+    { "join_lines", "Edit", action_join_lines },
+    { "select_line", "Edit", action_select_line },
+    { "insert_line_below", "Edit", action_insert_line_below },
+    { "insert_line_above", "Edit", action_insert_line_above },
+    { "delete_word_left", "Edit", action_delete_word_left },
+    { "delete_word_right", "Edit", action_delete_word_right },
+    { "delete_to_line_start", "Edit", action_delete_to_line_start },
+    { "delete_to_line_end", "Edit", action_delete_to_line_end },
     { "reopen_closed_tab","File",      action_reopen_closed_tab },
     { "toggle_autosave", "File",       action_toggle_autosave },
     { "insert_table",    "Edit",       action_insert_table    },
     { "toggle_split",    "View",       action_toggle_split    },
     { "toggle_spellcheck","View",      action_toggle_spellcheck },
     { "add_to_dictionary","Edit",      action_add_word_to_dict },
+
+    /* "Cursor" actions only run in the editor: elsewhere their keys fall
+     * through to the preview's scrolling, and the palette leaves them out. */
+    { "word_left", "Cursor", action_word_left },
+    { "word_right", "Cursor", action_word_right },
+    { "paragraph_up", "Cursor", action_paragraph_up },
+    { "paragraph_down", "Cursor", action_paragraph_down },
+    { "doc_start", "Cursor", action_doc_start },
+    { "doc_end", "Cursor", action_doc_end },
+    { "select_word_left", "Cursor", action_select_word_left },
+    { "select_word_right", "Cursor", action_select_word_right },
+    { "select_paragraph_up", "Cursor", action_select_paragraph_up },
+    { "select_paragraph_down", "Cursor", action_select_paragraph_down },
+    { "select_to_start", "Cursor", action_select_to_start },
+    { "select_to_end", "Cursor", action_select_to_end },
 
     { "settings",        "App",        action_settings        },
     { "keybindings",     "App",        action_keybindings     },
@@ -26793,6 +26860,41 @@ static const struct { const char* keystr; const char* action; } DEFAULT_KEYS[] =
     { "alt+down",     "move_line_down" },
     { "shift+alt+down", "duplicate_line" },
     { "shift+alt+up", "duplicate_line_up" },
+    { "ctrl+shift+k", "delete_line"    },
+    { "ctrl+j",       "join_lines"     },
+    { "ctrl+l",       "select_line"    },
+    { "alt+return",   "insert_line_below" },
+    { "shift+alt+return", "insert_line_above" },
+#if defined(__APPLE__)
+    { "alt+backspace",  "delete_word_left"     },
+    { "alt+delete",     "delete_word_right"    },
+    { "ctrl+backspace", "delete_to_line_start" },
+    { "shift+alt+left",  "select_word_left"    },
+    { "shift+alt+right", "select_word_right"   },
+    { "ctrl+up",         "doc_start"           },
+    { "ctrl+down",       "doc_end"             },
+    { "ctrl+shift+up",   "select_to_start"     },
+    { "ctrl+shift+down", "select_to_end"       },
+#else
+    { "ctrl+backspace", "delete_word_left"     },
+    { "ctrl+delete",    "delete_word_right"    },
+    { "ctrl+left",        "word_left"             },
+    { "ctrl+right",       "word_right"            },
+    { "ctrl+up",          "paragraph_up"          },
+    { "ctrl+down",        "paragraph_down"        },
+    { "ctrl+shift+left",  "select_word_left"      },
+    { "ctrl+shift+right", "select_word_right"     },
+    { "ctrl+shift+up",    "select_paragraph_up"   },
+    { "ctrl+shift+down",  "select_paragraph_down" },
+    /* The older clipboard keys, still on every PC keyboard. */
+    { "ctrl+insert",  "copy"           },
+    { "shift+insert", "paste"          },
+    { "shift+delete", "cut"            },
+#endif
+    { "ctrl+home",       "doc_start"       },
+    { "ctrl+end",        "doc_end"         },
+    { "ctrl+shift+home", "select_to_start" },
+    { "ctrl+shift+end",  "select_to_end"   },
     { "ctrl+=",       "zoom_in"        },
     { "ctrl+shift+=", "zoom_in"        },
     { "ctrl+keypad_+", "zoom_in"       },
@@ -26821,6 +26923,15 @@ static const char* hoswl_action_name(void (*fn)(App*))
     return NULL;
 }
 #endif
+
+/* A caret jump: means nothing outside the editor. */
+static bool action_is_cursor(const char* name)
+{
+    for (int i = 0; ACTIONS[i].name; ++i)
+        if (strcmp(ACTIONS[i].name, name) == 0)
+            return strcmp(ACTIONS[i].category, "Cursor") == 0;
+    return false;
+}
 
 static const char* default_action_for(const char* keystr)
 {
@@ -28918,11 +29029,9 @@ static void app_event(App* a, const SDL_Event* e)
                 if (k == SDLK_UP)   { vsearch_move(a, -1); break; }
                 if (k == SDLK_BACKSPACE) {
                     if (a->vsearch_qlen > 0) {
-                        do { a->vsearch_qlen--; }
-                        while (a->vsearch_qlen > 0 &&
-                               ((unsigned char)a->vsearch_query[a->vsearch_qlen]
-                                & 0xC0) == 0x80);
-                        a->vsearch_query[a->vsearch_qlen] = 0;
+                        a->vsearch_qlen = query_backspace(
+                            a->vsearch_query, a->vsearch_qlen,
+                            (mod & KMOD_WORD) != 0);
                         vsearch_rebuild(a);
                     }
                     break;
@@ -28956,11 +29065,9 @@ static void app_event(App* a, const SDL_Event* e)
                 }
                 if (k == SDLK_BACKSPACE) {
                     if (a->switcher_qlen > 0) {
-                        do { a->switcher_qlen--; }
-                        while (a->switcher_qlen > 0 &&
-                               ((unsigned char)a->switcher_query[a->switcher_qlen]
-                                & 0xC0) == 0x80);
-                        a->switcher_query[a->switcher_qlen] = 0;
+                        a->switcher_qlen = query_backspace(
+                            a->switcher_query, a->switcher_qlen,
+                            (mod & KMOD_WORD) != 0);
                         switcher_rebuild(a);
                     }
                     break;
@@ -29038,11 +29145,9 @@ static void app_event(App* a, const SDL_Event* e)
                 }
                 if (k == SDLK_BACKSPACE) {
                     if (a->cmdp_qlen > 0) {
-                        do { a->cmdp_qlen--; }
-                        while (a->cmdp_qlen > 0 &&
-                               ((unsigned char)a->cmdp_query[a->cmdp_qlen]
-                                & 0xC0) == 0x80);
-                        a->cmdp_query[a->cmdp_qlen] = 0;
+                        a->cmdp_qlen = query_backspace(
+                            a->cmdp_query, a->cmdp_qlen,
+                            (mod & KMOD_WORD) != 0);
                         cmdp_rebuild(a);
                     }
                     break;
@@ -29079,8 +29184,11 @@ static void app_event(App* a, const SDL_Event* e)
                         wc_close(a);
                         /* fall through to normal handling */
                     } else {
-                        buffer_delete_back(&a->buf);
-                        wc_rebuild(a);
+                        if (mod & KMOD_WORD) buffer_delete_word_left(&a->buf);
+                        else                 buffer_delete_back(&a->buf);
+                        /* A word can reach past the opening bracket. */
+                        if (a->buf.cursor < a->wc_anchor) wc_close(a);
+                        else                              wc_rebuild(a);
                         update_window_title(a);
                         ensure_cursor_visible(a);
                         bump_blink(a);
@@ -29101,7 +29209,7 @@ static void app_event(App* a, const SDL_Event* e)
 
             /* Theme grid swallows every key while open (Esc cancels it
              * and returns to Settings when it came from there). */
-            if (a->themes_active) { themes_key(a, k); break; }
+            if (a->themes_active) { themes_key(a, k, mod); break; }
             if (a->fonts_active)  { fonts_key(a, k);  break; }
 
             /* Color picker overlay swallows nav keys while open. */
@@ -29331,6 +29439,9 @@ static void app_event(App* a, const SDL_Event* e)
                             while (step < *fcur &&
                                 ((unsigned char)field[*fcur - step] & 0xC0) == 0x80)
                                 step++;
+                            if (mod & KMOD_WORD)
+                                step = *fcur - (size_t)input_word_left(
+                                    field, (int)*fcur);
                             memmove(field + *fcur - step,
                                     field + *fcur,
                                     *flen - *fcur + 1);
@@ -29344,6 +29455,9 @@ static void app_event(App* a, const SDL_Event* e)
                             while (*fcur + step < *flen &&
                                 ((unsigned char)field[*fcur + step] & 0xC0) == 0x80)
                                 step++;
+                            if (mod & KMOD_WORD)
+                                step = (size_t)input_word_right(
+                                    field, (int)*flen, (int)*fcur) - *fcur;
                             memmove(field + *fcur,
                                     field + *fcur + step,
                                     *flen - *fcur - step + 1);
@@ -29416,6 +29530,7 @@ static void app_event(App* a, const SDL_Event* e)
                 a->edit_mode && !a->viewing_image &&
                 buffer_has_selection(&a->buf))
                 aname = "bold";
+            if (aname && !a->edit_mode && action_is_cursor(aname)) aname = NULL;
             if (aname) {
                 ActionFn fn = find_action(aname);
 #if defined(__APPLE__)
@@ -29435,12 +29550,11 @@ static void app_event(App* a, const SDL_Event* e)
                  * selection. Ctrl on Windows/Linux, Option on macOS (where
                  * Cmd+arrows go to line / document ends instead). */
 #if defined(__APPLE__)
-                bool word = (mod & KMOD_ALT) != 0;
                 bool cmd  = (mod & KMOD_GUI) != 0;
 #else
-                bool word = (mod & KMOD_CTRL) != 0;
                 bool cmd  = false;
 #endif
+                bool word = (mod & KMOD_WORD) != 0;
                 switch (k) {
                     case SDLK_LEFT:
                         if      (cmd)  buffer_move_line_start(&a->buf, sel);
@@ -29470,8 +29584,15 @@ static void app_event(App* a, const SDL_Event* e)
                         if (ctrl) buffer_move_doc_end (&a->buf, sel);
                         else      buffer_move_line_end(&a->buf, sel);
                         break;
-                    case SDLK_BACKSPACE: buffer_delete_back   (&a->buf); break;
-                    case SDLK_DELETE:    buffer_delete_forward(&a->buf); break;
+                    case SDLK_BACKSPACE:
+                        if      (cmd)  buffer_delete_line_start(&a->buf);
+                        else if (word) buffer_delete_word_left (&a->buf);
+                        else           buffer_delete_back      (&a->buf);
+                        break;
+                    case SDLK_DELETE:
+                        if (word) buffer_delete_word_right(&a->buf);
+                        else      buffer_delete_forward   (&a->buf);
+                        break;
                     case SDLK_RETURN:
                     case SDLK_KP_ENTER:
                         if (!smart_enter(a)) buffer_insert(&a->buf, "\n", 1);

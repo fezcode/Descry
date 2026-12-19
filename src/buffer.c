@@ -526,9 +526,8 @@ static int word_class(unsigned char c)
     return 1;
 }
 
-void buffer_move_word_left(Buffer* b, bool select)
+static size_t word_left_of(const Buffer* b)
 {
-    start_or_clear_selection(b, select);
     const unsigned char* d = (const unsigned char*)b->data;
     size_t i = b->cursor;
     if (i > 0 && d[i - 1] == '\n') {
@@ -540,14 +539,19 @@ void buffer_move_word_left(Buffer* b, bool select)
             while (i > 0 && d[i - 1] != '\n' && word_class(d[i - 1]) == cls) i--;
         }
     }
-    b->cursor = i;
+    return i;
+}
+
+void buffer_move_word_left(Buffer* b, bool select)
+{
+    start_or_clear_selection(b, select);
+    b->cursor = word_left_of(b);
     b->pref_col = (int)(b->cursor - line_start_of(b->data, b->cursor));
     b->coalesce = OP_NONE;
 }
 
-void buffer_move_word_right(Buffer* b, bool select)
+static size_t word_right_of(const Buffer* b)
 {
-    start_or_clear_selection(b, select);
     const unsigned char* d = (const unsigned char*)b->data;
     size_t i = b->cursor, n = b->len;
     if (i < n && d[i] == '\n') {
@@ -559,9 +563,58 @@ void buffer_move_word_right(Buffer* b, bool select)
             while (i < n && d[i] != '\n' && word_class(d[i]) == cls) i++;
         }
     }
-    b->cursor = i;
+    return i;
+}
+
+void buffer_move_word_right(Buffer* b, bool select)
+{
+    start_or_clear_selection(b, select);
+    b->cursor = word_right_of(b);
     b->pref_col = (int)(b->cursor - line_start_of(b->data, b->cursor));
     b->coalesce = OP_NONE;
+}
+
+/* Delete the bytes between the cursor and `to`, on either side of it, as an
+ * undo step of its own. Undo puts the cursor back where it was. */
+static void delete_to(Buffer* b, size_t to)
+{
+    if (to == b->cursor) return;
+    bool   back = to < b->cursor;
+    size_t lo   = back ? to : b->cursor;
+    size_t n    = back ? b->cursor - to : to - b->cursor;
+    push_op(b, back ? OP_DELETE_BACK : OP_DELETE_FWD, lo, b->data + lo, n);
+    apply_delete(b, lo, n);
+    b->cursor     = lo;
+    b->sel_anchor = -1;
+    b->pref_col   = (int)(lo - line_start_of(b->data, lo));
+    b->coalesce   = OP_NONE;
+    update_dirty(b);
+}
+
+void buffer_delete_word_left(Buffer* b)
+{
+    if (buffer_has_selection(b)) buffer_delete_selection(b);
+    else                         delete_to(b, word_left_of(b));
+}
+
+void buffer_delete_word_right(Buffer* b)
+{
+    if (buffer_has_selection(b)) buffer_delete_selection(b);
+    else                         delete_to(b, word_right_of(b));
+}
+
+void buffer_delete_line_start(Buffer* b)
+{
+    if (buffer_has_selection(b)) buffer_delete_selection(b);
+    else                         delete_to(b, line_start_of(b->data, b->cursor));
+}
+
+void buffer_delete_line_end(Buffer* b)
+{
+    if (buffer_has_selection(b)) { buffer_delete_selection(b); return; }
+    size_t le = line_end_of(b->data, b->len, b->cursor);
+    if (le > b->cursor && b->data[le - 1] == '\r') le--;    /* keep CRLF whole */
+    delete_to(b, le);
 }
 
 /* A line holding nothing but whitespace separates paragraphs. */

@@ -18,6 +18,23 @@ bool lineops_move(Buffer* b, int dir);
  * above (dir < 0, the caret stays on the upper copy). */
 bool lineops_duplicate(Buffer* b, int dir);
 
+/* Remove the touched lines. The caret keeps its column on the line that
+ * takes their place. False when the text is empty. */
+bool lineops_delete(Buffer* b);
+
+/* Select the touched lines whole, line break included. Repeating it takes
+ * in one more line each time. */
+void lineops_select_line(Buffer* b);
+
+/* Open an empty line below (dir > 0) or above (dir < 0) the touched lines,
+ * with the same indentation, and put the caret on it. */
+void lineops_insert_line(Buffer* b, int dir);
+
+/* Join the touched lines into one (a single line joins the next), with one
+ * space in place of each break and the blanks around it. False when there
+ * is no line to join. */
+bool lineops_join(Buffer* b);
+
 /* Prefix every touched line with `unit` (blank lines are skipped when
  * several lines are touched). */
 bool lineops_indent(Buffer* b, const char* unit);
