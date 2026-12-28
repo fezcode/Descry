@@ -15,6 +15,7 @@
 #include "nanosvg.h"
 #include "nanosvgrast.h"
 
+#include "anim.h"
 #include "svg_extra.h"
 
 #if defined(_WIN32)
@@ -46,6 +47,12 @@ typedef struct ImageEntry {
     int                 w, h;
     SDL_atomic_t        state;      /* EntryState, shared with worker */
     int                 is_url;
+    int                 why;        /* ST_FAILED: the IMG_* status to report */
+    /* Animated pictures only (NULL = a still, or played to its end). */
+    Anim*               anim;
+    int                 plays_left; /* loops still to go, 0 = for ever */
+    Uint32              due;        /* tick at which the next frame shows */
+    Uint32              drawn;      /* frame serial it was last on screen */
     struct ImageEntry*  next;
 } ImageEntry;
 
@@ -68,6 +75,7 @@ struct ImageCache {
     int           shutting_down;
     Uint32        wake_event;       /* user event type used to wake the loop */
     int           remote;           /* fetch http(s) images (setting remote_images) */
+    Uint32        serial;           /* bumped by image_cache_begin_frame */
 };
 
 /* ----------------------------------------------------------------------- *
@@ -308,7 +316,7 @@ static unsigned char* load_svg(const char* path, int* w, int* h)
     return px;
 }
 
-static SDL_Texture* upload(SDL_Renderer* r, unsigned char* px, int w, int h)
+static SDL_Texture* upload(SDL_Renderer* r, const unsigned char* px, int w, int h)
 {
     /* RGBA byte order in our buffer matches SDL_PIXELFORMAT_ABGR8888 on
      * little-endian. (Byte 0 = R, 1 = G, 2 = B, 3 = A.) */
@@ -333,11 +341,12 @@ static int has_ext(const char* path, const char* ext)
 }
 
 /* ----------------------------------------------------------------------- *
- * Format detection (by extension, falling back to a content sniff so a URL
- * with no/wrong extension still decodes).
+ * Format detection: by content, so a WebP saved as x.png or a URL with no
+ * extension still decodes; the extension decides only when that says nothing
+ * (an SVG with a long comment before its <svg> tag).
  * ----------------------------------------------------------------------- */
 
-typedef enum { FMT_UNKNOWN, FMT_PNG, FMT_JPG, FMT_SVG } ImgFmt;
+typedef enum { FMT_UNKNOWN, FMT_PNG, FMT_JPG, FMT_SVG, FMT_ANIM, FMT_BMP } ImgFmt;
 
 static ImgFmt fmt_from_ext(const char* path)
 {
@@ -358,6 +367,10 @@ static ImgFmt fmt_sniff(const char* path)
         return FMT_PNG;
     if (n >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF)
         return FMT_JPG;
+    if (anim_is_webp(b, n) || anim_is_gif(b, n))
+        return FMT_ANIM;
+    if (n >= 30 && b[0] == 'B' && b[1] == 'M')
+        return FMT_BMP;
     /* SVG: an "<svg" tag within the first chunk (skips any XML prolog / BOM). */
     for (size_t i = 0; i + 4 <= n; ++i) {
         if (b[i] == '<' &&
@@ -371,28 +384,96 @@ static ImgFmt fmt_sniff(const char* path)
 
 static ImgFmt fmt_of(const char* path)
 {
-    ImgFmt f = fmt_from_ext(path);
-    return f != FMT_UNKNOWN ? f : fmt_sniff(path);
+    ImgFmt f = fmt_sniff(path);
+    return f != FMT_UNKNOWN ? f : fmt_from_ext(path);
 }
 
-static SDL_Texture* decode_file(SDL_Renderer* r, const char* path, int* w, int* h)
+/* BMP through SDL. The size is checked first, before SDL allocates for it. */
+static unsigned char* load_bmp(const char* path, int* w, int* h)
+{
+    size_t n = 0;
+    unsigned char* d = (unsigned char*)slurp(path, &n);
+    if (!d) return NULL;
+    unsigned char* px = NULL;
+    if (n >= 54) {
+        #define LE32(p) ((uint32_t)(p)[0] | (uint32_t)(p)[1] << 8 | \
+                         (uint32_t)(p)[2] << 16 | (uint32_t)(p)[3] << 24)
+        uint32_t iw = LE32(d + 18), ih = LE32(d + 22);
+        #undef LE32
+        if (ih > 0x80000000u) ih = 0u - ih;             /* top-down rows */
+        if (iw > 0 && ih > 0 && iw <= IMG_MAX_SIDE && ih <= IMG_MAX_SIDE &&
+            (uint64_t)iw * ih <= IMG_MAX_PIXELS)
+        {
+            SDL_Surface* s = SDL_LoadBMP_RW(SDL_RWFromConstMem(d, (int)n), 1);
+            SDL_Surface* c = s ? SDL_ConvertSurfaceFormat(s, SDL_PIXELFORMAT_ABGR8888, 0) : NULL;
+            if (c && (px = malloc((size_t)c->w * c->h * 4)) != NULL) {
+                for (int y = 0; y < c->h; ++y)
+                    memcpy(px + (size_t)y * c->w * 4,
+                           (unsigned char*)c->pixels + (size_t)y * c->pitch,
+                           (size_t)c->w * 4);
+                *w = c->w; *h = c->h;
+            }
+            SDL_FreeSurface(c);
+            SDL_FreeSurface(s);
+        }
+    }
+    free(d);
+    return px;
+}
+
+/* GIF and WebP. Uploads the first frame; when there are more, the decoder
+ * stays open in the entry for image_cache_play. */
+static SDL_Texture* load_anim(SDL_Renderer* r, ImageEntry* e, const char* path)
+{
+    size_t n = 0;
+    unsigned char* data = (unsigned char*)slurp(path, &n);
+    if (!data) return NULL;
+    Anim* a = anim_open(data, n, IMG_MAX_SIDE, IMG_MAX_PIXELS);
+    if (!a) { free(data); return NULL; }
+    int delay = 0;
+    const unsigned char* px = anim_next(a, &delay);
+    SDL_Texture* tex = px ? upload(r, px, anim_width(a), anim_height(a)) : NULL;
+    if (tex) {
+        e->w = anim_width(a);
+        e->h = anim_height(a);
+        if (anim_frames(a) > 1) {
+            e->anim       = a;
+            e->plays_left = anim_loops(a);
+            /* Start on a shared 50 ms beat, so several pictures with the same
+             * frame time change together and cost one redraw, not one each. */
+            Uint32 now = SDL_GetTicks();
+            e->due = now + (50 - now % 50) + (Uint32)delay;
+            a = NULL;
+        }
+    }
+    anim_close(a);
+    return tex;
+}
+
+/* Decode the file at `path` into e->tex / e->w / e->h; on failure e->why
+ * says what went wrong. */
+static SDL_Texture* decode_file(SDL_Renderer* r, ImageEntry* e, const char* path)
 {
     unsigned char* px = NULL;
     int iw = 0, ih = 0;
     /* Regular files only: a FIFO or device named x.png would block the UI
      * thread forever in fopen/fread. */
     struct stat st;
+    e->why = IMG_MISSING;
     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return NULL;
+    e->why = IMG_FAILED;
     switch (fmt_of(path)) {
         case FMT_PNG: px = load_png(path, &iw, &ih); break;
         case FMT_JPG: px = load_jpg(path, &iw, &ih); break;
         case FMT_SVG: px = load_svg(path, &iw, &ih); break;
-        default: break;   /* gif/webp/bmp/unknown: unsupported for now */
+        case FMT_BMP: px = load_bmp(path, &iw, &ih); break;
+        case FMT_ANIM: return e->tex = load_anim(r, e, path);
+        default: e->why = IMG_UNSUPPORTED; break;
     }
     SDL_Texture* tex = px ? upload(r, px, iw, ih) : NULL;
     free(px);
-    if (tex) { *w = iw; *h = ih; }
-    return tex;
+    if (tex) { e->w = iw; e->h = ih; }
+    return e->tex = tex;
 }
 
 /* ----------------------------------------------------------------------- *
@@ -630,6 +711,7 @@ void image_cache_destroy(ImageCache* c)
         free(e->key);
         free(e->temp_path);
         if (e->tex) SDL_DestroyTexture(e->tex);
+        anim_close(e->anim);
         free(e);
         e = n;
     }
@@ -648,19 +730,18 @@ SDL_Texture* image_cache_get(ImageCache* c, const char* src,
         if (strcmp(e->key, src) != 0) continue;
         int st = SDL_AtomicGet(&e->state);
         if (st == ST_READY)   { *w = e->w; *h = e->h; *status = IMG_READY; return e->tex; }
-        if (st == ST_FAILED)  { *status = IMG_FAILED;  return NULL; }
+        if (st == ST_FAILED)  { *status = e->why;      return NULL; }
         if (st == ST_LOADING) { *status = IMG_LOADING; return NULL; }
         /* ST_DOWNLOADED: bytes are on disk; decode + upload on this (main)
          * thread now. */
-        SDL_Texture* tex = decode_file(c->renderer, e->temp_path, &e->w, &e->h);
+        SDL_Texture* tex = decode_file(c->renderer, e, e->temp_path);
         if (tex) {
-            e->tex = tex;
             SDL_AtomicSet(&e->state, ST_READY);
             *w = e->w; *h = e->h; *status = IMG_READY;
             return tex;
         }
         SDL_AtomicSet(&e->state, ST_FAILED);
-        *status = IMG_FAILED;
+        *status = e->why;
         return NULL;
     }
 
@@ -668,20 +749,21 @@ SDL_Texture* image_cache_get(ImageCache* c, const char* src,
     ImageEntry* e = calloc(1, sizeof *e);
     e->key    = strdup(src);
     e->is_url = is_http_url(src);
+    e->why    = IMG_FAILED;
+    e->drawn  = c->serial - 1;      /* not on screen yet */
     e->next   = c->head;
     c->head   = e;
 
     if (!e->is_url) {
         /* Local file: decode synchronously, exactly like before. */
-        SDL_Texture* tex = decode_file(c->renderer, src, &e->w, &e->h);
+        SDL_Texture* tex = decode_file(c->renderer, e, src);
         if (tex) {
-            e->tex = tex;
             SDL_AtomicSet(&e->state, ST_READY);
             *w = e->w; *h = e->h; *status = IMG_READY;
             return tex;
         }
         SDL_AtomicSet(&e->state, ST_FAILED);
-        *status = IMG_FAILED;
+        *status = e->why;
         return NULL;
     }
 
@@ -707,4 +789,56 @@ SDL_Texture* image_cache_get(ImageCache* c, const char* src,
     }
     *status = IMG_LOADING;
     return NULL;
+}
+
+/* ----------------------------------------------------------------------- *
+ * Animated images
+ * ----------------------------------------------------------------------- */
+
+void image_cache_begin_frame(ImageCache* c)
+{
+    if (c) c->serial++;
+}
+
+void image_cache_play(ImageCache* c, const char* src)
+{
+    ImageEntry* e = c->head;
+    while (e && strcmp(e->key, src) != 0) e = e->next;
+    if (!e || SDL_AtomicGet(&e->state) != ST_READY || !e->anim) return;
+    e->drawn = c->serial;
+
+    Uint32 now  = SDL_GetTicks();
+    Sint32 late = (Sint32)(now - e->due);
+    if (late < 0) return;
+
+    int delay = 0;
+    const unsigned char* px = anim_next(e->anim, &delay);
+    if (!px && e->plays_left != 1) {            /* the end: go round again */
+        if (e->plays_left > 1) e->plays_left--;
+        anim_rewind(e->anim);
+        px = anim_next(e->anim, &delay);
+    }
+    if (!px) {                                  /* played out: rest here */
+        anim_close(e->anim);
+        e->anim = NULL;
+        return;
+    }
+    SDL_UpdateTexture(e->tex, NULL, px, e->w * 4);
+    /* Keep to the beat, but after a pause (scrolled away, minimized, a slow
+     * frame) carry on from here instead of racing to catch up. */
+    e->due = late < delay ? e->due + (Uint32)delay : now + (Uint32)delay;
+}
+
+int image_cache_next_due(const ImageCache* c)
+{
+    if (!c) return -1;
+    Uint32 now  = SDL_GetTicks();
+    int    best = -1;
+    for (const ImageEntry* e = c->head; e; e = e->next) {
+        if (!e->anim || e->drawn != c->serial) continue;
+        Sint32 left = (Sint32)(e->due - now);
+        if (left < 0) left = 0;
+        if (best < 0 || left < best) best = left;
+    }
+    return best;
 }

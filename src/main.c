@@ -8231,7 +8231,7 @@ static void render_line(App* a, const MdLine* line, int* y_inout, bool draw)
         /* An ![[embed]] reports its name, not the marker byte. */
         if (src[0] == MD_EMBED_MARK[0]) memmove(src, src + 1, strlen(src));
 
-        int img_w = 0, img_h = 0, img_status = IMG_FAILED;
+        int img_w = 0, img_h = 0, img_status = IMG_MISSING;
         SDL_Texture* tex = path[0] ? image_cache_get(a->imgcache, path,
                                                      &img_w, &img_h, &img_status)
                                    : NULL;
@@ -8245,6 +8245,8 @@ static void render_line(App* a, const MdLine* line, int* y_inout, bool draw)
             }
             if (draw) {
                 SDL_Rect dst = { x_start, y, draw_w, draw_h };
+                if (y < a->win_h && y + draw_h > 0)     /* on screen: animate */
+                    image_cache_play(a->imgcache, path);
                 SDL_RenderCopy(a->renderer, tex, NULL, &dst);
             }
             *y_inout = y + draw_h + lh / 4;
@@ -8255,7 +8257,11 @@ static void render_line(App* a, const MdLine* line, int* y_inout, bool draw)
             else if (strncmp(src, "http://", 7) == 0 || strncmp(src, "https://", 8) == 0)
                 snprintf(placeholder, sizeof placeholder, "[image failed: %s]", src);
             else
-                snprintf(placeholder, sizeof placeholder, "[image not found: %s]", src);
+                snprintf(placeholder, sizeof placeholder,
+                         img_status == IMG_MISSING     ? "[image not found: %s]" :
+                         img_status == IMG_UNSUPPORTED ? "[unsupported image format: %s]"
+                                                       : "[image is damaged or too large: %s]",
+                         src);
             if (draw) font_draw_line(a->font_code, placeholder, strlen(placeholder),
                                      x_start, y + font_ascent(a->font_code),
                                      a->fg_muted);
@@ -22488,6 +22494,7 @@ static void scr_seams(App* a)
 static void app_render(App* a)
 {
     app_animate(a);
+    image_cache_begin_frame(a->imgcache);
 
     bool  knit = knit_on(a);
     bool  scr  = scriptorium_on(a);
@@ -29663,6 +29670,12 @@ int main(int argc, char** argv)
         SDL_Event e;
         /* When the renderer is mid-animation we need 60fps, not 20fps. */
         int wait_ms = app.wants_anim_frame ? 16 : 50;
+        /* An animated picture on screen: wake when its next frame is due.
+         * Nobody sees a minimized window, so there it rests. */
+        bool anim_ok = !(SDL_GetWindowFlags(app.window) &
+                         (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN));
+        int  due_ms  = anim_ok ? image_cache_next_due(app.imgcache) : -1;
+        if (due_ms >= 0 && due_ms < wait_ms) wait_ms = due_ms;
         if (SDL_WaitEventTimeout(&e, wait_ms)) {
             do { app_event(&app, &e); } while (SDL_PollEvent(&e));
             frames_owed = 2;    /* this frame, plus one to let layout settle */
@@ -29695,7 +29708,8 @@ int main(int argc, char** argv)
             uint32_t key = idle_visual_key(&app, now);
             if (g_redraw || key != last_key || (uint32_t)app.buf.seq != last_seq)
                 frames_owed = frames_owed > 2 ? frames_owed : 2;
-            if (frames_owed > 0 || app.wants_anim_frame || now - last_render >= 1000) {
+            if (frames_owed > 0 || app.wants_anim_frame || now - last_render >= 1000 ||
+                (anim_ok && image_cache_next_due(app.imgcache) == 0)) {
                 g_redraw    = false;
                 last_key    = key;
                 last_seq    = (uint32_t)app.buf.seq;

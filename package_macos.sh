@@ -129,7 +129,11 @@ fi
 # --- bundle the dylibs (self-contained) ----------------------------------
 if command -v dylibbundler >/dev/null 2>&1; then
     echo "Bundling dylibs (dylibbundler) ..."
+    # -s: libwebp names its libsharpyuv through @rpath, and a library that
+    # dylibbundler cannot find makes it stop and ask on the terminal.
+    webp_lib="$(pkg-config --variable=libdir libwebp 2>/dev/null || true)"
     dylibbundler -cd -of -b \
+        -s "${webp_lib:-/opt/homebrew/lib}" \
         -x "$app/Contents/MacOS/descry" \
         -d "$app/Contents/Frameworks/" \
         -p "@executable_path/../Frameworks/"

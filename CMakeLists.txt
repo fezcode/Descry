@@ -49,10 +49,12 @@ pkg_check_modules(FREETYPE REQUIRED IMPORTED_TARGET freetype2)
 pkg_check_modules(HARFBUZZ REQUIRED IMPORTED_TARGET harfbuzz)
 pkg_check_modules(LIBPNG   REQUIRED IMPORTED_TARGET libpng)
 pkg_check_modules(LIBJPEG  REQUIRED IMPORTED_TARGET libjpeg)
+pkg_check_modules(LIBWEBP  REQUIRED IMPORTED_TARGET libwebpdemux libwebp)
 
 # --- the binary -----------------------------------------------------------
 add_executable(descry
   src/main.c
+  src/anim.c
   src/buffer.c
   src/lineops.c
   src/decor.c
@@ -131,6 +133,7 @@ target_link_libraries(descry PRIVATE
   PkgConfig::HARFBUZZ
   PkgConfig::LIBPNG
   PkgConfig::LIBJPEG
+  PkgConfig::LIBWEBP
   lua_static
   md4c
   md4c-html
@@ -234,10 +237,12 @@ if(DESCRY_TESTS)
   # command line. The OS clipboard and the browser itself are not touched.
   add_executable(test_export tests/test_export.c src/clipimage.c src/pdfexport.c src/pathsafe.c)
   target_link_libraries(test_export PRIVATE PkgConfig::LIBPNG)
+  add_executable(test_anim tests/test_anim.c src/anim.c)
+  target_link_libraries(test_anim PRIVATE PkgConfig::LIBWEBP)
   foreach(t test_tabs test_hoswl test_icons test_reveal test_markdown test_graph
             test_mermaid test_inputfield test_lua_sandbox test_svg_extra
             test_scriptorium test_vault test_export test_lineops
-            test_mathtex test_codehl)
+            test_mathtex test_codehl test_anim)
     target_include_directories(${t} PRIVATE src vendor/nanosvg)
     # The tests are written with assert(); Release adds -DNDEBUG, which would
     # compile every check out and leave a test that passes by doing nothing.
@@ -262,4 +267,5 @@ if(DESCRY_TESTS)
   add_test(NAME vault COMMAND test_vault)
   add_test(NAME export COMMAND test_export)
   add_test(NAME lineops COMMAND test_lineops)
+  add_test(NAME anim COMMAND test_anim)
 endif()

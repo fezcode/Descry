@@ -1,6 +1,6 @@
 [app]
 name    = "Descry"
-version = "0.102.0"
+version = "0.103.0"
 id      = "com.fezcode.descry"
 icon    = "resources/descry.ico"
 
@@ -20,8 +20,8 @@ settings_dirs = ["${APPDATA}/fezcode/Descry"]   # offered as "Also remove my set
 
 [[steps]]
 type  = "welcome"
-title = "Descry 0.102.0"
-body  = "This wizard will install Descry 0.102.0 on your computer.\n\nClick Next to continue."
+title = "Descry 0.103.0"
+body  = "This wizard will install Descry 0.103.0 on your computer.\n\nClick Next to continue."
 
 [[steps]]
 type  = "license"
@@ -32,7 +32,7 @@ file  = "LICENSE.txt"
 [[steps]]
 type  = "folder"
 title = "Select Folder"
-body  = "Choose where to install Descry 0.102.0."
+body  = "Choose where to install Descry 0.103.0."
 
 [[steps]]
 type  = "shortcuts"
@@ -121,6 +121,18 @@ src = "build/libstdc++-6.dll"
 dst = "${INSTALLDIR}/libstdc++-6.dll"
 
 [[files]]
+src = "build/libsharpyuv-0.dll"
+dst = "${INSTALLDIR}/libsharpyuv-0.dll"
+
+[[files]]
+src = "build/libwebp-7.dll"
+dst = "${INSTALLDIR}/libwebp-7.dll"
+
+[[files]]
+src = "build/libwebpdemux-2.dll"
+dst = "${INSTALLDIR}/libwebpdemux-2.dll"
+
+[[files]]
 src = "build/libwinpthread-1.dll"
 dst = "${INSTALLDIR}/libwinpthread-1.dll"
 
@@ -177,5 +189,5 @@ data  = "${INSTALLDIR}"
 hive  = "HKCU"
 key   = "Software\\Fezcode\\Descry"
 value = "Version"
-data  = "0.102.0"
+data  = "0.103.0"
 

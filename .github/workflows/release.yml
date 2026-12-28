@@ -40,7 +40,7 @@ jobs:
           ref: ${{ inputs.ref || github.ref }}
           persist-credentials: false
       - name: Dependencies
-        run: brew install ninja pkg-config sdl2 freetype harfbuzz libpng jpeg dylibbundler
+        run: brew install ninja pkg-config sdl2 freetype harfbuzz libpng jpeg webp dylibbundler
       - name: Build + package
         run: ./package_macos.sh --dmg --zip
       - name: Self-contained check
@@ -100,7 +100,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq cmake ninja-build pkg-config \
-            libsdl2-dev libfreetype-dev libharfbuzz-dev libpng-dev libjpeg-dev \
+            libsdl2-dev libfreetype-dev libharfbuzz-dev libpng-dev libjpeg-dev libwebp-dev \
             libfuse2 file
       - name: Build
         run: ./build.sh
@@ -195,6 +195,7 @@ jobs:
             mingw-w64-x86_64-harfbuzz
             mingw-w64-x86_64-libpng
             mingw-w64-x86_64-libjpeg-turbo
+            mingw-w64-x86_64-libwebp
       - name: Build
         # CMakeLists bundles the MinGW runtime DLLs next to descry.exe.
         run: |

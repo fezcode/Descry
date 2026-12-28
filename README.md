@@ -15,7 +15,8 @@ preview rendering, plugin host — without the Electron tax.
 - **Live preview** of CommonMark via [md4c](https://github.com/mity/md4c)
   — headings, lists, task lists, code fences, block quotes, tables,
   inline styles, links, soft and hard breaks.
-- **Images** in preview — local `png` / `jpg` / `svg`, and `http(s)`
+- **Images** in preview — local `png` / `jpg` / `svg` / `webp` / `gif` /
+  `bmp`, with animated WebP and GIF playing while on screen, and `http(s)`
   URLs fetched on a background thread and cached on disk. SVG goes
   through nanosvg plus a second pass for the `<text>`, logo `<image>`
   and rounded-corner `<clipPath>` nanosvg ignores, so a README's
@@ -235,13 +236,13 @@ Settings → Theme.
 | Markdown parser  | [md4c](https://github.com/mity/md4c) (vendored)  |
 | Scripting        | Lua 5.4 (vendored)                               |
 | SVG icons / pills| [nanosvg](https://github.com/memononen/nanosvg) (vendored) |
-| Image decode     | libpng, libjpeg                                  |
+| Image decode     | libpng, libjpeg, libwebp (GIF: `anim.c`)         |
 | Anti-aliasing    | custom analytic signed-distance-field pill rasterizer |
 | Build            | CMake + Ninja                                    |
 
 No GTK, no Qt, no web view, no JS runtime. The compiled binary is a
 single `descry.exe` plus its DLL dependencies (SDL2, FreeType,
-HarfBuzz, libpng, libjpeg).
+HarfBuzz, libpng, libjpeg, libwebp).
 
 ---
 
@@ -250,7 +251,7 @@ HarfBuzz, libpng, libjpeg).
 ### Windows (MSYS2 MinGW-w64)
 
 ```sh
-pacman -S mingw-w64-x86_64-{gcc,cmake,ninja,SDL2,freetype,harfbuzz,libpng,libjpeg-turbo}
+pacman -S mingw-w64-x86_64-{gcc,cmake,ninja,SDL2,freetype,harfbuzz,libpng,libjpeg-turbo,libwebp}
 cmake -G Ninja -B build
 ninja -C build
 ./build/descry.exe
@@ -297,7 +298,7 @@ Apple Silicon and Intel both work; the app renders crisp on Retina and
 falls back to system fonts (Menlo) automatically.
 
 ```sh
-brew install cmake ninja pkg-config sdl2 freetype harfbuzz libpng jpeg
+brew install cmake ninja pkg-config sdl2 freetype harfbuzz libpng jpeg webp
 # Apple Silicon Homebrew lives under /opt/homebrew; on Intel use /usr/local.
 # libjpeg is keg-only, so point pkg-config at it explicitly:
 export PKG_CONFIG_PATH="/opt/homebrew/opt/jpeg/lib/pkgconfig:/opt/homebrew/lib/pkgconfig"
@@ -322,7 +323,7 @@ For distribution to other Macs, sign with a Developer ID
 ### Linux
 
 ```sh
-apt install build-essential cmake ninja-build libsdl2-dev libfreetype-dev libharfbuzz-dev libpng-dev libjpeg-dev
+apt install build-essential cmake ninja-build libsdl2-dev libfreetype-dev libharfbuzz-dev libpng-dev libjpeg-dev libwebp-dev
 cmake -G Ninja -B build
 ninja -C build
 ./build/descry
@@ -405,7 +406,8 @@ src/             - C sources (single-binary)
   lua_host.c/h   - Lua state, plugin loader, action registry, buffer/
                    vault/event bridge for plugins
   vault.c/h      - recursive directory scan + native dialogs
-  image.c/h      - PNG/JPG/SVG decode -> SDL_Texture cache
+  image.c/h      - image decode -> SDL_Texture cache, animation clock
+  anim.c/h       - GIF and WebP, decoded one frame at a time
   svg_extra.c/h  - the <text>/<image>/clipPath nanosvg drops, so
                    README badges render with their labels
   regex.c/h      - in-house regex engine (find/replace)

@@ -1,7 +1,7 @@
 # Images in Descry
 
 Descry renders inline images in preview mode for PNG, JPG/JPEG, GIF,
-WEBP and BMP — both as embeds inside a note and as standalone files
+WEBP, BMP and SVG — both as embeds inside a note and as standalone files
 you click in the sidebar. This note demonstrates the syntax.
 
 ## Basic embed
@@ -30,6 +30,8 @@ Images can be referenced three ways:
 3. **From the vault root** — anything not absolute uses the open note's
    directory as the base, so `images/foo.png` works from any note in
    `data/`.
+
+Animated GIF and WEBP files play while they are on screen.
 
 External `http://` and `https://` URLs are **not** fetched — only
 local files.

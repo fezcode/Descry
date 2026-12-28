@@ -48,8 +48,8 @@ done
 for tool in cmake ninja pkg-config; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "build.sh: required tool '$tool' not found on PATH." >&2
-        echo "  macOS:  brew install cmake ninja pkg-config sdl2 freetype harfbuzz libpng jpeg" >&2
-        echo "  Linux:  apt install cmake ninja-build pkg-config libsdl2-dev libfreetype-dev libharfbuzz-dev libpng-dev libjpeg-dev" >&2
+        echo "  macOS:  brew install cmake ninja pkg-config sdl2 freetype harfbuzz libpng jpeg webp" >&2
+        echo "  Linux:  apt install cmake ninja-build pkg-config libsdl2-dev libfreetype-dev libharfbuzz-dev libpng-dev libjpeg-dev libwebp-dev" >&2
         exit 1
     fi
 done
